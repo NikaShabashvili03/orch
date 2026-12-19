@@ -1,0 +1,1 @@
+Add and export a slugify(s) function to str.js so that str.test.js passes (lowercase, non-alphanumerics collapse to single dashes, no leading/trailing dash). Do not edit the test.

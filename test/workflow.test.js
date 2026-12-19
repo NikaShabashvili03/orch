@@ -322,3 +322,30 @@ test('a step can ask an earlier step\'s agent a question and runs again with the
   assert.equal(s3.asked, 3);
   assert.equal(r3.status, 'blocked');
 });
+
+test('a check that cannot run is skipped; it does not drive fix rounds', async () => {
+  const { brokenCheck } = await import('../src/engine.js');
+  assert.match(brokenCheck('npm error Missing script: "test"\nnpm error', 1), /Missing script/);
+  assert.ok(brokenCheck("'pytest' is not recognized as an internal or external command", 1));
+  assert.ok(brokenCheck('bash: foo: command not found', 127));
+  assert.equal(brokenCheck('# tests 3\n# fail 1\nAssertionError: 6 !== 10', 1), '');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'orc-chk-'));
+  fs.writeFileSync(path.join(dir, 'package.json'), '{"type":"module"}');
+  const e = new Engine(dir, structuredClone(DEFAULTS));
+  const s = { id: 's1', verify: 'npm test' };
+  assert.equal(await e.runChecks([s]), null);
+  assert.equal(s.verify, '');
+});
+
+test('quickTriage decides obvious requests without a model call', async () => {
+  const { quickTriage } = await import('../src/engine.js');
+  assert.equal(quickTriage('add a sub function to math.js'), 'task');
+  assert.equal(quickTriage('Fix the failing test'), 'task');
+  assert.equal(quickTriage('დაამატე ღილაკი'), 'task');
+  assert.equal(quickTriage('what does add return?'), 'question');
+  assert.equal(quickTriage('რა აკეთებს ეს ფუნქცია?'), 'question');
+  assert.equal(quickTriage('how does auth work, and then fix the bug?'), '');
+  assert.equal(quickTriage('the login page is broken'), '');
+  assert.equal(quickTriage('can you add a button'), '');
+  assert.equal(quickTriage('address the comments'), '');
+});

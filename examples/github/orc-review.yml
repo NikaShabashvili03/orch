@@ -1,0 +1,35 @@
+# orc reviews every pull request: one review with a summary and inline comments,
+# updated on each push. Copy to .github/workflows/orc-review.yml.
+name: orc review
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+# Reading code and writing review comments is all it needs.
+permissions:
+  contents: read
+  pull-requests: write
+
+concurrency:
+  group: orc-review-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  review:
+    # Pull requests from forks get no secrets, so the agents could not sign in.
+    if: github.event.pull_request.head.repo.full_name == github.repository && !github.event.pull_request.draft
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # the base commit, for the diff
+
+      - uses: NikaShabashvili03/CLI@main
+        with:
+          mode: review
+          agents: claude # or: claude,codex (each reviews, findings are merged)
+          effort: high
+          claude-code-oauth-token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          # codex-auth-json: ${{ secrets.CODEX_AUTH_JSON }}

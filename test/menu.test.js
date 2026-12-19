@@ -42,7 +42,7 @@ test('suggest: argument values, current marked, agent sub-menus', () => {
   assert.match(modes[1].label, /✓/);
   assert.deepEqual(suggest('/effort x', engine).map((m) => m.line), ['/effort xhigh', '/effort max']);
   assert.deepEqual(suggest('/agent codex o', engine).map((m) => m.line), ['/agent codex on', '/agent codex off']);
-  assert.deepEqual(suggest('@cl', engine).map((m) => m.line), ['@claude ']);
+  assert.deepEqual(suggest('@cl', engine).map((m) => m.line).filter((l) => !l.includes('/')), ['@claude ']); // files may follow
 });
 
 test('screen: menu completes, Enter runs, Esc hides, text submits', async () => {

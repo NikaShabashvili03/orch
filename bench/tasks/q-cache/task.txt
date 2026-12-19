@@ -1,0 +1,1 @@
+In cache.js, what happens when get() is called on an expired entry? Answer in one or two sentences; do not change any files.

@@ -65,7 +65,7 @@ Files: ${step.files?.length ? step.files.join(', ') : 'as needed'}
 Do: ${step.do}
 Done when: ${step.done}${step.roleRules ? `\nRole rules (${step.role}):\n${step.roleRules}` : ''}
 ${extra ? `\n${extra}\n` : ''}
-Rules: change only what this step needs; keep the existing style; no unrelated refactors; never start servers, watchers or interactive programs; quick checks are fine.
+Rules: change only what this step needs; keep the existing style; no unrelated refactors; never start servers, watchers or interactive programs; quick checks are fine. If a check named in the step cannot run because of project setup (for example a missing npm script), verify another way (run the test file directly), report "done" and say so in note: "blocked" is only for work you could not do.
 If you cannot go on without information another agent has (how an earlier step shaped an API, why it chose something), you may stop early and ask instead: {"status":"question","ask":{"to":"<an earlier step id, or planner>","question":"one precise question"}}. You get the answer and run again. Ask only when reading the code cannot tell you.
 Finish with ONLY this JSON: {"status":"done"|"blocked","summary":"what you changed, 1-2 sentences","note":"blocker or follow-up, else empty","learned":["lasting facts about this project the next agents should know (a command that works, a gotcha, where something lives); usually empty"]}`;
 }

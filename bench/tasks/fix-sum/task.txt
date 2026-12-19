@@ -1,0 +1,1 @@
+npm test sum.test.js is failing: sumTo(4) should be 10. Fix the bug in sum.js (do not edit the test).

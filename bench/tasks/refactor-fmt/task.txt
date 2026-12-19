@@ -1,0 +1,1 @@
+cart.js and invoice.js duplicate the cents-to-dollars formatting. Extract it into a new money.js exporting formatMoney(cents) (returns "$2.50") and use it from both files. Keep behaviour; app.test.js must pass.

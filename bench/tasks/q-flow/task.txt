@@ -1,0 +1,1 @@
+What does a() return, and why? Trace through the files. Answer briefly; do not change files.

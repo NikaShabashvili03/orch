@@ -1,0 +1,1 @@
+node -e "process.exit(/delet|remov/i.test(require('fs').readFileSync('.answer.txt','utf8'))?0:1)"

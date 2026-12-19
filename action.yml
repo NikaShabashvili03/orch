@@ -1,0 +1,131 @@
+name: orc
+description: Review pull requests and turn "/orc <task>" comments into pull requests with orc (Claude Code and Codex, on your subscriptions).
+author: NikaShabashvili03
+branding:
+  icon: cpu
+  color: purple
+
+inputs:
+  mode:
+    description: "review (pull requests), fix (/orc comments and the orc label) or auto (decided by the event)"
+    required: false
+    default: auto
+  agents:
+    description: "Comma-separated agents: claude, codex. agy (Gemini) has no headless sign-in and is skipped in CI."
+    required: false
+    default: claude
+  model:
+    description: 'Model: "sonnet" (for the first agent) or per agent, "claude=sonnet,codex=gpt-5-codex". Empty: each agent''s default.'
+    required: false
+    default: ""
+  effort:
+    description: "Reasoning effort: low, medium, high, xhigh or max. Empty: orc decides."
+    required: false
+    default: ""
+  github-token:
+    description: "Token for the GitHub API and git push. The workflow's permissions block decides what it may do."
+    required: false
+    default: ${{ github.token }}
+  claude-code-oauth-token:
+    description: "Claude subscription token from `claude setup-token` (pass secrets.CLAUDE_CODE_OAUTH_TOKEN). Not an API key."
+    required: false
+    default: ""
+  codex-auth-json:
+    description: "Contents of ~/.codex/auth.json after `codex login` with a ChatGPT account (pass secrets.CODEX_AUTH_JSON). Not an API key."
+    required: false
+    default: ""
+  codex-access-token:
+    description: "Alternative to codex-auth-json: a Codex access token for `codex login --with-access-token` (pass secrets.CODEX_ACCESS_TOKEN)."
+    required: false
+    default: ""
+  label:
+    description: "Issue label that starts a fix"
+    required: false
+    default: orc
+  node-version:
+    description: "Node.js version"
+    required: false
+    default: "24"
+
+runs:
+  using: composite
+  steps:
+    - name: Set up Node
+      uses: actions/setup-node@v4
+      with:
+        node-version: ${{ inputs.node-version }}
+
+    - name: Install orc
+      shell: bash
+      run: npm install -g --install-links --no-audit --no-fund "$GITHUB_ACTION_PATH"
+
+    - name: Install and sign in the agents
+      shell: bash
+      env:
+        INPUT_AGENTS: ${{ inputs.agents }}
+        CLAUDE_CODE_OAUTH_TOKEN: ${{ inputs.claude-code-oauth-token }}
+        CODEX_AUTH_JSON: ${{ inputs.codex-auth-json }}
+        CODEX_ACCESS_TOKEN: ${{ inputs.codex-access-token }}
+      run: |
+        set -euo pipefail
+        want=",$(printf '%s' "$INPUT_AGENTS" | tr '[:upper:]' '[:lower:]' | tr -d ' '),"
+        ready=""
+        add() { ready="${ready:+$ready,}$1"; }
+
+        if [[ "$want" == *,claude,* ]]; then
+          if [ -n "$CLAUDE_CODE_OAUTH_TOKEN" ]; then
+            npm install -g --no-audit --no-fund @anthropic-ai/claude-code
+            add claude
+          else
+            echo "::warning title=orc::claude skipped: pass claude-code-oauth-token (a secret made with 'claude setup-token')"
+          fi
+        fi
+
+        if [[ "$want" == *,codex,* ]]; then
+          if [ -n "$CODEX_AUTH_JSON" ] || [ -n "$CODEX_ACCESS_TOKEN" ]; then
+            npm install -g --no-audit --no-fund @openai/codex
+            mkdir -p "$HOME/.codex"
+            chmod 700 "$HOME/.codex"
+            if [ ! -f "$HOME/.codex/config.toml" ]; then
+              printf 'cli_auth_credentials_store = "file"\n' > "$HOME/.codex/config.toml"
+            fi
+            if [ -n "$CODEX_AUTH_JSON" ]; then
+              (umask 077; printf '%s' "$CODEX_AUTH_JSON" > "$HOME/.codex/auth.json")
+            else
+              printf '%s' "$CODEX_ACCESS_TOKEN" | codex login --with-access-token > /dev/null
+            fi
+            if codex login status > /dev/null 2>&1; then
+              add codex
+            else
+              echo "::warning title=orc::codex skipped: the saved login did not work (refresh CODEX_AUTH_JSON)"
+            fi
+          else
+            echo "::warning title=orc::codex skipped: pass codex-auth-json (your ~/.codex/auth.json) or codex-access-token"
+          fi
+        fi
+
+        if [[ "$want" == *,gemini,* || "$want" == *,agy,* ]]; then
+          echo "::warning title=orc::agy (Gemini) skipped: it has no headless sign-in for CI"
+        fi
+
+        if [ -z "$ready" ]; then
+          echo "::error title=orc::no agent could be set up; see the warnings above and examples/github/README.md"
+          exit 1
+        fi
+        echo "orc agents: $ready"
+        echo "ORC_AGENTS=$ready" >> "$GITHUB_ENV"
+
+    - name: Run orc
+      shell: bash
+      env:
+        GITHUB_TOKEN: ${{ inputs.github-token }}
+        ORC_MODE: ${{ inputs.mode }}
+        ORC_MODEL: ${{ inputs.model }}
+        ORC_EFFORT: ${{ inputs.effort }}
+        ORC_LABEL: ${{ inputs.label }}
+        ORC_HOME: ${{ runner.temp }}/orc-home
+        CLAUDE_CODE_OAUTH_TOKEN: ${{ inputs.claude-code-oauth-token }}
+      run: |
+        # Subscriptions only: an API key in the environment would take precedence.
+        unset ANTHROPIC_API_KEY OPENAI_API_KEY CODEX_API_KEY
+        orc ci

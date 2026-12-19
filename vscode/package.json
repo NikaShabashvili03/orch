@@ -1,0 +1,167 @@
+{
+  "name": "orc-vscode",
+  "displayName": "orc",
+  "description": "Run orc from VS Code: workflows, checkpoint diffs, vault notes and agent limits.",
+  "version": "0.1.0",
+  "publisher": "orc-cli",
+  "license": "MIT",
+  "repository": "https://github.com/NikaShabashvili03/CLI",
+  "engines": {
+    "vscode": "^1.90.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "icon": "media/icon.png",
+  "main": "./extension.js",
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "contributes": {
+    "commands": [
+      {
+        "command": "orc.open",
+        "title": "Open",
+        "category": "orc",
+        "icon": "$(terminal)"
+      },
+      {
+        "command": "orc.runTask",
+        "title": "Run Task…",
+        "category": "orc",
+        "icon": "$(play)"
+      },
+      {
+        "command": "orc.askSelection",
+        "title": "Ask (selection)",
+        "category": "orc"
+      },
+      {
+        "command": "orc.continue",
+        "title": "Continue",
+        "category": "orc",
+        "icon": "$(debug-continue)"
+      },
+      {
+        "command": "orc.usage",
+        "title": "Show Usage",
+        "category": "orc"
+      },
+      {
+        "command": "orc.refresh",
+        "title": "Refresh",
+        "category": "orc",
+        "icon": "$(refresh)"
+      },
+      {
+        "command": "orc.openVaultNote",
+        "title": "Open Vault Note",
+        "category": "orc"
+      },
+      {
+        "command": "orc.openDiff",
+        "title": "Open Checkpoint Diff",
+        "category": "orc"
+      },
+      {
+        "command": "orc.selectStep",
+        "title": "Show Step Checkpoint",
+        "category": "orc"
+      }
+    ],
+    "keybindings": [
+      {
+        "command": "orc.open",
+        "key": "ctrl+shift+o",
+        "mac": "cmd+shift+o"
+      }
+    ],
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "orc",
+          "title": "orc",
+          "icon": "media/orc.svg"
+        }
+      ]
+    },
+    "views": {
+      "orc": [
+        {
+          "id": "orc.workflows",
+          "name": "Workflows"
+        },
+        {
+          "id": "orc.checkpoints",
+          "name": "Checkpoints"
+        },
+        {
+          "id": "orc.vault",
+          "name": "Vault"
+        }
+      ]
+    },
+    "menus": {
+      "view/title": [
+        {
+          "command": "orc.runTask",
+          "when": "view == orc.workflows",
+          "group": "navigation@1"
+        },
+        {
+          "command": "orc.continue",
+          "when": "view == orc.workflows",
+          "group": "navigation@2"
+        },
+        {
+          "command": "orc.refresh",
+          "when": "view =~ /^orc\\./",
+          "group": "navigation@9"
+        }
+      ],
+      "editor/context": [
+        {
+          "command": "orc.askSelection",
+          "when": "editorHasSelection",
+          "group": "orc"
+        }
+      ],
+      "commandPalette": [
+        {
+          "command": "orc.openVaultNote",
+          "when": "false"
+        },
+        {
+          "command": "orc.openDiff",
+          "when": "false"
+        },
+        {
+          "command": "orc.selectStep",
+          "when": "false"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "orc",
+      "properties": {
+        "orc.path": {
+          "type": "string",
+          "default": "orc",
+          "description": "Command used to start orc."
+        },
+        "orc.defaultMode": {
+          "type": "string",
+          "default": "",
+          "enum": [
+            "",
+            "default",
+            "acceptEdits",
+            "plan",
+            "auto"
+          ],
+          "description": "Permission mode passed as --permission-mode (empty = orc's own default)."
+        }
+      }
+    }
+  }
+}

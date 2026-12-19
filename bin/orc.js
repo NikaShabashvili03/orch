@@ -44,6 +44,7 @@ ${k.bold('Options:')}
   -h, --help                      display help for command
 
 ${k.bold('Commands:')}
+  ci                              GitHub Actions: review PRs, run /orc comments (examples/github)
   agents                          list agents and whether each is ready
   config [get|set|list] [key] [v] read or change settings (~/.orc/config.json)
   doctor                          check the agent CLIs, versions and logins
@@ -137,7 +138,7 @@ if (v['permission-mode']) {
 if (v['dangerously-skip-permissions']) engine.permMode = 'auto';
 if (v.plan) engine.permMode = 'plan';
 
-const COMMANDS = new Set(['schedule', 'agents', 'config', 'doctor', 'init', 'login', 'logout', 'mcp', 'models', 'run', 'sessions', 'status', 'diff', 'undo', 'rewind', 'update']);
+const COMMANDS = new Set(['schedule', 'ci', 'agents', 'config', 'doctor', 'init', 'login', 'logout', 'mcp', 'models', 'run', 'sessions', 'status', 'diff', 'undo', 'rewind', 'update']);
 const sub = !v.print && positionals.length && COMMANDS.has(positionals[0]) ? positionals.shift() : null;
 
 function pickSession() {
@@ -241,6 +242,11 @@ async function command(name) {
       await say('/update');
       const u = await selfUpdate({ log });
       return !['pull-failed', 'tests-failed'].includes(u.reason);
+    }
+    case 'ci': {
+      const { runCI } = await import('../src/ci.js');
+      const r = await runCI({ env: process.env, cwd: process.cwd() });
+      return r.ok;
     }
     case 'schedule': {
       // orc schedule add <name> "<when>" "<task>" [--permission-mode m] | list | remove <name> | run <name>

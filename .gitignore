@@ -7,3 +7,4 @@ out.txt
 .env
 .env.*
 !.env.example
+bench/results/

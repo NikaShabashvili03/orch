@@ -36,6 +36,25 @@ const meta = (...parts) => k.gray(parts.filter(Boolean).join(' · '));
 
 export const PERM_MODES = ['default', 'acceptEdits', 'plan', 'auto'];
 
+// Clear-cut requests, decided without a model: imperative coding verbs are tasks, a
+// wh-question ending in a question mark is a question. Anything else returns '' (ask the model).
+const TASK_VERBS = /^(please\s+)?(add|fix|implement|create|write|refactor|rename|remove|delete|update|change|make|build|move|convert|migrate|replace|optimi[sz]e|upgrade|install|set ?up|generate|translate|clean ?up|split|extract|integrate|დაამატე|გაასწორე|შექმენი|გააკეთე|დაწერე|წაშალე|შეცვალე|გადაიტანე|ააწყე|გადაწერე|დააყენე|ჩაამატე)(?=\s|$)/iu;
+const QUESTION = /^(what|why|how|where|which|who|when|is|are|does|do|can|could|should|explain|რა|რატომ|როგორ|სად|რომელი|ვინ|როდის|ახსენი)(?=\s|$)/iu;
+export function quickTriage(task = '') {
+  const t = String(task).trim();
+  if (TASK_VERBS.test(t)) return 'task';
+  if (/\?\s*$/.test(t) && QUESTION.test(t) && !/\b(and|then)\s+(add|fix|change|make|write|update|create)\b/i.test(t)) return 'question';
+  return '';
+}
+
+// A check that fails because it cannot run at all (as opposed to failing tests): returns the reason.
+export function brokenCheck(out = '', code = 1) {
+  const t = String(out);
+  const m = t.match(/Missing script: "?[\w:-]+"?|is not recognized as an internal or external command|command not found|No such file or directory.*(?:npm|node|pnpm|yarn)|Cannot find module '[^']*\b(?:jest|vitest|mocha|ts-node)\b|ENOENT[^\n]*spawn/i);
+  if (m) return m[0];
+  return code === 127 || (code === 9009 && /not recognized/i.test(t)) ? `exit ${code}` : '';
+}
+
 export class Engine {
   constructor(cwd, cfg) {
     this.cwd = cwd;
@@ -215,6 +234,12 @@ export class Engine {
 
   // A cheap, quick call (Claude Haiku when there is Claude) that says question or task.
   async triage(task) {
+    // Obvious requests need no model call (≈7k tokens and 2s saved); unclear ones go to a cheap model.
+    const quick = quickTriage(task);
+    if (quick) {
+      log(k.gray(`  ⎿  ${quick === 'question' ? 'Question · answering directly' : 'Task · planning a workflow'}`));
+      return quick;
+    }
     const av = available(this.cfg);
     const agent = av.includes(this.cfg.triageAgent) ? this.cfg.triageAgent : ['claude', 'gemini', 'codex'].find((a) => av.includes(a));
     if (!agent) return 'task';
@@ -730,6 +755,7 @@ Reply with ONLY this JSON: {"winner": <candidate number>, "why": "one sentence"}
   }
 
   async verifyAndFix(batch, before) {
+    let lastSig = null;
     const reviewOn = this.cfg.review === 'on' || (this.cfg.review !== 'off' && this.mode.review);
     let reviewed = false;
     for (let attempt = 0; ; attempt++) {
@@ -756,6 +782,10 @@ Reply with ONLY this JSON: {"winner": <candidate number>, "why": "one sentence"}
       }
       if (!report) return true;
       if (attempt >= this.mode.maxFix) return false;
+      // A fix round that changed nothing and hit the same error will not do better the next time.
+      const sig = `${now}|${report.replace(/\d+(\.\d+)?m?s\b|\d{4}-\d\d-\d\dT[\d:._Z-]+/g, '')}`;
+      if (sig === lastSig) { log(k.yellow('  ↻ the last fix round changed nothing and the error is the same: stopping')); return false; }
+      lastSig = sig;
       const owner = batch[0];
       log(k.yellow(`↻ fix ${attempt + 1}/${this.mode.maxFix} → ${owner.id} ${owner.agent}`));
       const others = batch.length > 1 ? `\nSteps that ran in parallel with yours: ${batch.map((s) => `${s.id} ${s.title}`).join('; ')}` : '';
@@ -775,6 +805,13 @@ Reply with ONLY this JSON: {"winner": <candidate number>, "why": "one sentence"}
       board.done(it, { status: r.code === 0 ? 'done' : this.aborted ? 'cancelled' : 'failed', output: `\`\`\`\n${tail(r.out, 30, 3000)}\n\`\`\`` });
       if (this.aborted) return null;
       if (r.code === 0) { log(`  ${k.green('✔')} ${meta(cmd, fmtDur(r.ms))}`); continue; }
+      // The check itself cannot run here (no such npm script, no such command): skip it rather
+      // than make agents "fix" code that is fine.
+      if (brokenCheck(r.out, r.code)) {
+        log(`  ${k.yellow('⚠')} ${cmd} ${meta("can't run here, skipped")} ${k.gray(short(brokenCheck(r.out, r.code), 80))}`);
+        for (const s of batch) if (s.verify === cmd) s.verify = '';
+        continue;
+      }
       log(`  ${k.red('✖')} ${cmd} ${meta(`exit ${r.code}${r.killed ? ` (${r.killed})` : ''}`)}`);
       log(k.dim(tail(r.out, 8, 800).replace(/^/gm, '    ')));
       return { cmd, tail: tail(r.out) };
