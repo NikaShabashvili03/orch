@@ -42,6 +42,17 @@ export class Board {
     this.ended = 0;
     this.paused = false;
   }
+  // The phases of a run: Plan first and Verify last are orc's own (the planning calls; the checks
+  // and reviews), the ones in between are what the planner chose (Audit, Implement, ...).
+  setPhases(list = []) {
+    const mid = (list.length ? list : [PHASES[1]]).map((p) => ({ title: p.title, detail: p.detail || '' }));
+    this.phases = [{ ...PHASES[0] }, ...mid, { ...PHASES[2] }];
+  }
+  // An agent in a phase nobody announced gets one: before Verify.
+  ensurePhase(title) {
+    if (this.kind !== 'orch' || !title || this.phases.some((p) => p.title === title)) return;
+    this.phases.splice(Math.max(1, this.phases.length - 1), 0, { title, detail: '' });
+  }
   // A new turn. Side questions (/btw) that are still running stay on the board.
   begin(title, kind) {
     if (this.kind === 'orch' && this.items.some((i) => !i.side)) {
@@ -68,6 +79,7 @@ export class Board {
       ctrl: null, stopReq: false, restartReq: false,
     };
     this.items.push(it);
+    if (!it.side) this.ensurePhase(it.phase);
     return it;
   }
   get(key) { return this.items.find((i) => i.key === key); }

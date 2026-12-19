@@ -1,8 +1,13 @@
 // Prompt templates. Kept short on purpose: every word here is paid for on every call.
 
 const PLAN_SHAPE = `{"goal":"the task restated in English, complete and precise","summary":"one or two sentences","assumptions":[],"questions":[],"answer":"",
-"steps":[{"id":"s1","title":"short imperative","agent":"<team member>","effort":"low|medium|high|xhigh",
+"phases":[{"title":"Audit","detail":"what this phase achieves, one line","expand":false}],
+"steps":[{"id":"s1","phase":"Audit","title":"short imperative","agent":"<team member>","effort":"low|medium|high|xhigh",
 "deps":[],"files":["path"],"role":"","do":"exact instructions","done":"how to tell it is finished","verify":""}]}`;
+
+// What a step does, for the phase it sits in: orc's own phases are not the planner's to make.
+const PHASE_RULES = (mode) => `- PHASES: group the steps into phases named for what happens in them (for example Audit, Design, Implement, Migrate, Test, Document), at most ${mode.maxPhases || 4}. Phases run one after another: every step of a phase must finish before the next phase starts, and steps inside a phase run in parallel when their files differ. Each step names its phase. Put investigation first (an Audit step reads and reports, it does not edit) when the change should be based on what is found. A small task is one phase, "Execute". Do not make phases called Plan or Verify: orc plans, and runs the project's checks and a review after the steps itself.
+- A later phase whose steps depend on what an earlier phase finds (an audit lists the problems, one fix step per problem) is declared with "expand": true and no steps. After the earlier phases are done you are asked for its steps, with the findings in front of you. Use it only when the number or kind of steps cannot be known now.`;
 
 function team(cfg, members) {
   return members.map((m) => `- ${m}: ${cfg.agents[m]?.strengths || ''}`).join('\n');
@@ -22,7 +27,8 @@ ${team(cfg, members)}
 ${roles ? `\n${roles}\n` : ''}
 RULES
 - Each step runs in a fresh agent with no memory of the others, and every call has a large fixed cost. Use as few steps as the task allows: 1 for a small change, at most ${mode.maxSteps}. Merge small related edits.
-- A step must stand alone: name the files, say exactly what to change, and how to tell it is done.
+${PHASE_RULES(mode)}
+- A step must stand alone: name the files, say exactly what to change, and how to tell it is done. A step that only investigates says in "done" what it must report (its summary is handed to the later phases).
 - deps: ids that must finish first. Steps without a dependency between them run in parallel, so give them disjoint files.
 - effort: low = mechanical, medium = normal, high = tricky, xhigh = hard algorithmic or design work.
 - verify: optional quick non-interactive shell command proving the step. Never a server, watcher or prompt. It runs in ${process.platform === 'win32' ? 'Windows cmd.exe: no POSIX syntax such as test, $(...), grep or cat; prefer node -e "..."' : 'sh'}.${verify.length ? `\n- Already run after every step: ${verify.join(' ; ')}` : ''}
@@ -35,6 +41,31 @@ ${prev ? (prev.paused
     : `\nPREVIOUS PLAN:\n${JSON.stringify(prev)}\nUSER FEEDBACK ON IT:\n${feedback}\nReturn the revised plan.\n`) : ''}
 Reply with ONLY this JSON, no prose and no code fence:
 ${PLAN_SHAPE}`;
+}
+
+// A phase declared with "expand": its steps are asked for once the earlier phases are done.
+export function phasePrompt({ goal, phase, phases, done, cfg, members, mode, left }) {
+  return `You are the ORCHESTRATOR of a team of coding agents. Plan one phase of a running workflow; do not edit any file.
+
+GOAL: ${goal}
+
+PHASES OF THE WORKFLOW, in order: ${phases.map((p) => p.title).join(' → ')}
+PHASE TO PLAN NOW: ${phase.title}${phase.detail ? ` (${phase.detail})` : ''}
+
+WHAT THE EARLIER PHASES FOUND AND DID:
+${done || '- nothing recorded'}
+
+TEAM (give each step to the best fit):
+${team(cfg, members)}
+
+RULES
+- Steps of this phase run in parallel when their files differ, so give parallel steps disjoint files. A step runs in a fresh agent: name the files, say exactly what to do and how to tell it is done.
+- Use as few steps as the findings allow, at most ${left}. Merge small related items into one step.
+- If the earlier phases found nothing to do for this phase, return "steps":[].
+- Write everything in English.
+
+Reply with ONLY this JSON, no prose and no code fence:
+{"steps":[{"id":"x1","title":"short imperative","agent":"<team member>","effort":"low|medium|high|xhigh","deps":[],"files":["path"],"role":"","do":"exact instructions","done":"how to tell it is finished","verify":""}]}`;
 }
 
 export function critiquePrompt({ task, plan, cfg, members }) {
@@ -70,7 +101,7 @@ ${extra ? `\n${extra}\n` : ''}
 Rules: change only what this step needs; keep the existing style; no unrelated refactors; never start servers, watchers or interactive programs; quick checks are fine. If a check named in the step cannot run because of project setup (for example a missing npm script), verify another way (run the test file directly), report "done" and say so in note: "blocked" is only for work you could not do.
 If you cannot go on without information another agent has (how an earlier step shaped an API, why it chose something), you may stop early and ask instead: {"status":"question","ask":{"to":"<an earlier step id, or planner>","question":"one precise question"}}. You get the answer and run again. Ask only when reading the code cannot tell you.
 Write summary, note and learned in English.
-Finish with ONLY this JSON: {"status":"done"|"blocked","summary":"what you changed, 1-2 sentences","note":"blocker or follow-up, else empty","learned":["lasting facts about this project the next agents should know (a command that works, a gotcha, where something lives); usually empty"]}`;
+Finish with ONLY this JSON: {"status":"done"|"blocked","summary":"what you changed, 1-2 sentences; for a step that only investigates, what you found, concrete and complete (file names, numbers), up to 12 lines: later phases rely on it","note":"blocker or follow-up, else empty","learned":["lasting facts about this project the next agents should know (a command that works, a gotcha, where something lives); usually empty"]}`;
 }
 
 // Another agent's question during a workflow, answered by the agent that did the step it asks about.

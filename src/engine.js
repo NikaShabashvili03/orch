@@ -25,6 +25,7 @@ import { board, slug } from './board.js';
 import { renderMarkdown, bullet } from './md.js';
 import { launchDialog, verifyText, choiceDialog } from './launch.js';
 import { installExtras, ledgerLine } from './engine-extras.js';
+import { DEFAULT_PHASE, phasesOf, phaseOf } from './phases.js';
 
 export { ledgerLine }; // the REPL and the commands import it from here
 
@@ -37,6 +38,8 @@ const normPath = (f) => f.replace(/\\/g, '/').replace(/^\.\//, '').toLowerCase()
 const meta = (...parts) => k.gray(parts.filter(Boolean).join(' · '));
 
 export const PERM_MODES = ['default', 'acceptEdits', 'plan', 'auto'];
+
+export { DEFAULT_PHASE, phasesOf, phaseOf }; // the phases of a plan: phases.js
 
 // Clear-cut requests, decided without a model: imperative coding verbs are tasks, a
 // wh-question ending in a question mark is a question. Anything else returns '' (ask the model).
@@ -295,6 +298,7 @@ export class Engine {
       const r = role ? applyRole({ role: s.role }, roles) : {};
       return {
         id,
+        phase: short(String(s.phase || '').trim(), 24),
         title: short(s.title || s.do || id, 120),
         agent: team.includes(r.agent) ? r.agent : team.includes(s.agent) ? s.agent : fallback,
         effort: EFFORTS.includes(r.effort) ? r.effort : EFFORTS.includes(s.effort) ? s.effort : 'medium',
@@ -308,10 +312,49 @@ export class Engine {
       };
     });
     for (const s of steps) s.deps = s.deps.filter((d) => ids.has(d) && d !== s.id);
+    const phases = this.normalizePhases(raw.phases, steps);
     return {
       goal: String(raw.goal || ''), summary: String(raw.summary || ''), assumptions: arr(raw.assumptions), questions: arr(raw.questions),
-      answer: String(raw.answer || ''), steps, ...(raw.unrelated === true ? { unrelated: true } : {}),
+      answer: String(raw.answer || ''), phases, steps, ...(raw.unrelated === true ? { unrelated: true } : {}),
     };
+  }
+
+  // The phases the planner chose, cleaned up: unique short titles in order, at most maxPhases,
+  // every step in one of them. Plan and Verify are orc's own, so a planner phase of that name is
+  // dropped. A phase that is expanded later ("expand") may have no steps yet, but not the first.
+  // Sets step.phase on every step.
+  normalizePhases(rawPhases, steps) {
+    const max = this.mode?.maxPhases || 4;
+    const list = [];
+    const add = (title, detail = '', expand = false) => {
+      title = short(String(title || '').trim(), 24);
+      if (!title || /^(plan|verify)$/i.test(title)) return '';
+      const have = list.find((p) => p.title.toLowerCase() === title.toLowerCase());
+      if (have) return have.title;
+      list.push({ title, detail: short(String(detail || ''), 120), ...(expand ? { expand: true } : {}) });
+      return title;
+    };
+    for (const p of Array.isArray(rawPhases) ? rawPhases : []) {
+      if (p && typeof p === 'object') add(p.title, p.detail, p.expand === true);
+      else add(p);
+    }
+    for (const s of steps) s.phase = add(s.phase) || '';
+    if (!list.length) add(DEFAULT_PHASE.title, DEFAULT_PHASE.detail);
+    for (const s of steps) if (!s.phase) s.phase = list[0].title;
+    // Too many phases: the extra ones join the last one that is kept.
+    while (list.length > max) {
+      const gone = list.pop();
+      for (const s of steps) if (s.phase === gone.title) s.phase = list[list.length - 1].title;
+    }
+    // A phase with no steps is useless unless it is filled in later, and the first one cannot be.
+    const keep = list.filter((p, i) => steps.some((s) => s.phase === p.title) || (p.expand && i > 0));
+    if (!keep.length) keep.push(list[0]);
+    for (const s of steps) if (!keep.some((p) => p.title === s.phase)) s.phase = keep[0].title;
+    // "expand" only matters while the phase has no steps.
+    return keep.map((p) => {
+      const { expand, ...rest } = p;
+      return expand && !steps.some((s) => s.phase === p.title) ? { ...rest, expand: true } : rest;
+    });
   }
 
   async critique(task, plan, team) {
@@ -339,7 +382,12 @@ export class Engine {
     log(`\n${k.green('⏺')} ${k.bold(`Workflow(${board.name})`)}`);
     const w = Math.max(40, (process.stdout.columns || 100) - 7);
     if (plan.summary) wrap(plan.summary, w).forEach((l, i) => log(`${i ? '     ' : `  ${k.gray('⎿')}  `}${l}`));
-    log(k.gray(`${plan.summary ? '     ' : '  ⎿  '}Plan ✔ → Execute · ${n} agent${n === 1 ? '' : 's'} → Verify · ${verifyText(this)}`));
+    board.setPhases(phasesOf(plan));
+    const flow = phasesOf(plan).map((p) => {
+      const c = plan.steps.filter((s) => phaseOf(plan, s) === p.title).length;
+      return `${p.title}${c ? ` · ${c} agent${c === 1 ? '' : 's'}` : p.expand ? ' · steps decided later' : ''}`;
+    }).join(' → ');
+    log(k.gray(`${plan.summary ? '     ' : '  ⎿  '}Plan ✔ → ${flow} → Verify · ${verifyText(this)}`));
     this.showPlan({ ...plan, summary: '', assumptions: [] });
     log(k.gray('     ↓ to manage · ctrl+o /workflows · esc to interrupt'));
   }
@@ -348,7 +396,19 @@ export class Engine {
     if (plan.summary) log(`  ${plan.summary}`);
     for (const a of plan.assumptions || []) log(k.gray(`  · ${a}`));
     const w = Math.min(Math.max(10, ...plan.steps.map((s) => s.title.length)), 56);
-    for (const s of plan.steps) {
+    const phases = phasesOf(plan);
+    let shown = '';
+    // Steps listed phase by phase (the plan's order inside a phase); a phase that is filled in
+    // later is listed too, without steps.
+    const ordered = phases.flatMap((p) => plan.steps.filter((s) => phaseOf(plan, s) === p.title));
+    if (phases.length > 1) {
+      for (const p of phases) if (p.expand && !plan.steps.some((s) => phaseOf(plan, s) === p.title)) ordered.push({ id: '', phase: p.title, title: '', deps: [], later: true });
+    }
+    for (const s of ordered) {
+      // With several phases, each step list starts under its phase.
+      const ph = phaseOf(plan, s);
+      if (phases.length > 1 && ph !== shown) { shown = ph; const d = phases.find((p) => p.title === ph)?.detail; log(`  ${k.cyan('▸')} ${k.bold(ph)}${d ? k.gray(`  ${d}`) : ''}`); }
+      if (s.later) { log(k.gray('      its steps are planned when the earlier phases are done')); continue; }
       const st = status[s.id];
       const box = st === 'done' ? k.green('☒') : st === 'skipped' ? k.gray('⊘') : st === 'failed' ? k.red('☒') : '☐';
       log(`  ${box} ${k.bold(s.id.padEnd(3))} ${short(s.title, 56).padEnd(w)}  ${this.who(s.agent, this.stepModel(s), this.stepEffort(s))}${s.deps.length ? k.gray(` ← ${s.deps.join(',')}`) : ''}`);
@@ -477,9 +537,11 @@ export class Engine {
   // Every step of the plan on the board, so the live block shows what is still to come.
   boardSteps() {
     const st = this.state;
+    if (!st.plan.direct) board.setPhases(phasesOf(st.plan));
     for (const s of st.plan.steps) {
       const it = board.pending(s.id, {
         title: st.plan.direct ? short(st.task, 60) : `${s.id} ${s.title}`, agent: s.agent, model: this.stepModel(s), effort: this.stepEffort(s), role: 'exec',
+        phase: st.plan.direct ? '' : phaseOf(st.plan, s),
       });
       if (FINISHED.has(st.status[s.id])) it.status = st.status[s.id];
     }
@@ -549,7 +611,12 @@ export class Engine {
       const doneIds = new Set(done.map((s) => s.id));
       const rest = (revised.steps || []).filter((s) => !doneIds.has(s.id));
       for (const s of rest) if (st.status[s.id] && st.status[s.id] !== 'done') delete st.status[s.id];
-      st.plan = { ...st.plan, ...revised, goal: revised.goal || st.plan.goal, steps: [...done, ...rest] };
+      // The revised plan's phases, plus any phase an already finished step sits in (those come first).
+      const kept = [...done.map((s) => phaseOf(st.plan, s)), ...rest.map((s) => s.phase)];
+      const phases = [...(revised.phases || [])];
+      for (const t of [...new Set(kept)].reverse()) if (!phases.some((p) => p.title === t)) phases.unshift(phasesOf(st.plan).find((p) => p.title === t) || { title: t, detail: '' });
+      for (const s of done) s.phase = phaseOf(st.plan, s);
+      st.plan = { ...st.plan, ...revised, goal: revised.goal || st.plan.goal, phases, steps: [...done, ...rest] };
       st.amendments = [...(st.amendments || []), feedback];
       if (!rest.length) { log(k.gray('  ⎿  nothing left to do after that change')); st.paused = false; st.finished = true; this.save(); return true; }
       return await this.continueRun(opts, 'changed and resumed');
@@ -575,10 +642,27 @@ export class Engine {
     const steps = st.plan.steps;
     const t0 = Date.now();
     log('');
+    let announced = '';
     while (!this.aborted) {
       const pending = steps.filter((s) => !FINISHED.has(st.status[s.id]));
-      if (!pending.length) break;
-      const ready = pending.filter((s) => s.deps.every((d) => FINISHED.has(st.status[d])));
+      // Phases run in order: the current one is the first with unfinished steps (or one that is
+      // still to be planned). Nothing of a later phase starts before it is done.
+      const plan = st.plan;
+      const cur = phasesOf(plan).find((p) => pending.some((s) => phaseOf(plan, s) === p.title) || (p.expand && !p.expanded));
+      if (!cur) break;
+      if (cur.expand && !cur.expanded && !pending.some((s) => phaseOf(plan, s) === cur.title)) {
+        await this.expandPhase(cur);
+        if (this.aborted) break;
+        this.boardSteps();
+        this.save();
+        continue;
+      }
+      const inPhase = pending.filter((s) => phaseOf(plan, s) === cur.title);
+      if (announced !== cur.title && phasesOf(plan).length > 1) {
+        announced = cur.title;
+        log(k.gray(`  ▸ ${cur.title} · ${inPhase.length} agent${inPhase.length === 1 ? '' : 's'}`));
+      }
+      const ready = inPhase.filter((s) => s.deps.every((d) => FINISHED.has(st.status[d])));
       if (!ready.length) {
         log(k.red(`✖ steps ${pending.map((s) => s.id).join(', ')} wait on steps that did not finish`));
         return this.finish(t0, true);
@@ -654,6 +738,47 @@ export class Engine {
     return this.finish(t0, this.aborted);
   }
 
+  // A phase declared with "expand" gets its steps now, from what the earlier phases found. The
+  // planner sees their summaries; the new steps get fresh ids and join the plan.
+  async expandPhase(phase) {
+    const st = this.state;
+    const plan = st.plan;
+    phase.expanded = true;
+    const team = this.team();
+    const planner = this.plannerAgent();
+    const effort = this.cfg.mode === 'ultra' ? 'high' : 'medium';
+    const model = planner === this.cfg.planner ? this.cfg.plannerModel || '' : '';
+    const done = plan.steps.filter((s) => FINISHED.has(st.status[s.id]))
+      .map((s) => `- [${phaseOf(plan, s)}] ${s.id} ${s.title}: ${short(st.summaries[s.id] || '(no summary)', 1500)}`).join('\n');
+    const left = Math.max(1, (this.mode.maxSteps || 6) - plan.steps.length);
+    const r = await this.call({
+      agent: planner, role: 'plan', effort, model, key: `phase-${phase.title}`, title: `Plan ${phase.title}`,
+      label: `plan ${phase.title} ${this.nameOf(planner, model)}·${effort}`,
+      prompt: P.phasePrompt({ goal: this.goal(), phase, phases: phasesOf(plan), done, cfg: this.cfg, members: team, mode: this.mode, left }),
+    });
+    if (this.aborted) return;
+    if (st.base) this.guardReadOnly(st.base);
+    const raw = extractJSON(r.text);
+    if (!raw || !Array.isArray(raw.steps)) {
+      log(k.yellow(`! the planner gave no steps for ${phase.title}${r.ok ? '' : `: ${short(r.error, 200)}`}; skipping the phase`));
+      return;
+    }
+    const fresh = this.normalize({ steps: raw.steps, phases: [{ title: phase.title }] }, team, team.includes(planner) ? planner : team[0]).steps.slice(0, left);
+    // Fresh ids, and the planner's own ids in "deps" follow them.
+    let n = Math.max(0, ...plan.steps.map((s) => Number(/^s(\d+)$/.exec(s.id)?.[1]) || 0));
+    const rename = new Map(fresh.map((s) => [s.id, `s${++n}`]));
+    const added = new Set(rename.values());
+    for (const s of fresh) {
+      const mine = rename.get(s.id);
+      s.deps = s.deps.map((d) => rename.get(d) || d).filter((d) => d !== mine && (added.has(d) || plan.steps.some((x) => x.id === d)));
+      s.id = mine;
+      s.phase = phase.title;
+    }
+    plan.steps.push(...fresh);
+    log(`${k.green('⏺')} ${k.bold(`Plan ${phase.title}`)} ${this.who(planner, model, effort)} ${k.gray('·')} ${meta(fmtDur(r.ms), usageStr(r.usage), `${fresh.length} step${fresh.length === 1 ? '' : 's'}`)}`);
+    for (const s of fresh) log(k.gray(`  ☐ ${s.id} ${short(s.title, 70)}`));
+  }
+
   // Ready steps run together only when they declare disjoint files.
   pickBatch(ready) {
     const batch = [];
@@ -682,7 +807,7 @@ export class Engine {
     const st = this.state;
     const effort = effortOverride || this.stepEffort(s);
     const history = st.plan.steps.filter((x) => st.status[x.id] === 'done')
-      .map((x) => `${x.id} ${x.title}${st.summaries[x.id] ? `: ${st.summaries[x.id]}` : ''}`);
+      .map((x) => `${x.id}${st.plan.phases?.length > 1 ? ` [${phaseOf(st.plan, x)}]` : ''} ${x.title}${st.summaries[x.id] ? `: ${short(st.summaries[x.id], 900)}` : ''}`);
     let prompt = s.direct ? P.directPrompt({ task: s.do, convo: this.convo, plan: this.permMode === 'plan' && !s.ask, ask: !!s.ask }) : P.execPrompt({ task: this.goal(), step: s, history, extra });
     if (s.direct && extra) prompt += `\n\n${extra}`;
     const r = await this.call({

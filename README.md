@@ -104,7 +104,7 @@ Conversations are saved in `<project>/.orc/sessions/`. `orc -c` and `/resume` re
 plan → (plan review) → your approval → steps → checks → fix rounds → (review) → summary
 ```
 
-1. The **planner** (default: Gemini) splits the task and gives each step to the agent that fits it best, using the `strengths` of each agent from config.
+1. The **planner** (default: Gemini) splits the task into **phases** it names itself (for example Audit → Fix → Test), puts each step in a phase and gives it to the agent that fits it best, using the `strengths` of each agent from config. Phases run one after another; the steps inside a phase run in parallel when their files differ. orc adds its own **Plan** before them and **Verify** after them. A small task is a single phase, "Execute". A phase can be declared as *expand*: its steps are planned only after the earlier phases are done, from what they found (an Audit lists the problems, the Fix phase gets one step per problem). The number of phases is capped by the mode (eco 2, normal 4, ultra 6).
 2. A `Run workflow?` dialog shows the plan. You can run it, run it and stop asking this session, view the raw plan, decline, or type a note for the planner.
 3. **Steps** run in parallel where that is safe. Steps that touch the same files run in their own git worktrees and are merged afterwards (`/worktrees on|off`).
 4. **Checks** (your tests, lint, build) run locally. Only the last ~40 lines of an error go back to a model for a fix.

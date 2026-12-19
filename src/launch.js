@@ -3,6 +3,7 @@
 //   Yes, run it · Yes, and don't ask again this session · View raw plan · No
 // Typing instead gives the planner feedback for a new plan.
 import { k, tag, short, wrap, interactive } from './ui.js';
+import { phasesOf, phaseOf } from './phases.js';
 
 // What the Verify phase will do, in words.
 export function verifyText(engine) {
@@ -27,24 +28,36 @@ export function launchLines({ engine, name, plan, planner, critic, sel, raw, fee
   add();
   if (raw) {
     for (const s of plan.steps) {
-      add(`  ${k.bold(s.id)} ${s.title} ${engine.who(s.agent, engine.stepModel(s), engine.stepEffort(s))}${s.deps.length ? k.gray(` ← ${s.deps.join(',')}`) : ''}`);
+      add(`  ${k.bold(s.id)} ${k.gray(`[${phaseOf(plan, s)}]`)} ${s.title} ${engine.who(s.agent, engine.stepModel(s), engine.stepEffort(s))}${s.deps.length ? k.gray(` ← ${s.deps.join(',')}`) : ''}`);
       for (const [lab, v] of [['do', s.do], ['done when', s.done], ['files', s.files.join(', ')], ['check', s.verify]]) {
         if (v) for (const [i, l] of wrap(String(v), w - 16).entries()) add(k.gray(`      ${i ? ' '.repeat(10) : lab.padEnd(10)}${l}`));
       }
     }
     if (plan.assumptions?.length) { add(); for (const a of plan.assumptions) add(k.gray(`  · ${a}`)); }
   } else {
-    const per = {};
-    for (const s of plan.steps) { const kk = `${s.agent}\t${engine.stepModel(s)}`; per[kk] = (per[kk] || 0) + 1; }
+    // The phases the planner chose, each with its agents; Plan before them and Verify after are orc's.
+    const phases = phasesOf(plan);
+    const tw = Math.min(48, Math.max(10, ...plan.steps.map((s) => s.title.length)));
+    const lw = Math.max(9, ...phases.map((p) => p.title.length));
     add(`  ${k.bold('Phases')}`);
-    add(`  1. ${'Plan'.padEnd(9)} ${k.green('✔')} ${engine.who(planner, planner === engine.cfg.planner ? engine.cfg.plannerModel : '', '')}${critic ? k.gray(` · reviewed by ${engine.nameOf(critic, '')}`) : ''}`);
-    add(`  2. ${'Execute'.padEnd(9)} ${plan.steps.length} agent${plan.steps.length === 1 ? '' : 's'}: ${Object.entries(per).map(([a, n]) => `${engine.who(...a.split('\t'), '')} ×${n}`).join(k.gray(' · '))}`);
-    const tw = Math.min(48, Math.max(...plan.steps.map((s) => s.title.length)));
-    for (const s of plan.steps.slice(0, 12)) {
-      add(`     ${' '.repeat(9)} ${k.gray(s.id.padEnd(4))}${short(s.title, tw).padEnd(tw)}  ${engine.who(s.agent, engine.stepModel(s), engine.stepEffort(s))}${s.deps.length ? k.gray(` ← ${s.deps.join(',')}`) : ''}`);
-    }
-    if (plan.steps.length > 12) add(k.gray(`               … ${plan.steps.length - 12} more · View raw plan`));
-    add(`  3. ${'Verify'.padEnd(9)} ${k.gray(verifyText(engine))}`);
+    add(`  1. ${'Plan'.padEnd(lw)} ${k.green('✔')} ${engine.who(planner, planner === engine.cfg.planner ? engine.cfg.plannerModel : '', '')}${critic ? k.gray(` · reviewed by ${engine.nameOf(critic, '')}`) : ''}`);
+    let lines = 0;
+    let hidden = 0;
+    phases.forEach((p, n) => {
+      const mine = plan.steps.filter((s) => phaseOf(plan, s) === p.title);
+      const per = {};
+      for (const s of mine) { const kk = `${s.agent}\t${engine.stepModel(s)}`; per[kk] = (per[kk] || 0) + 1; }
+      const who = Object.entries(per).map(([a, c]) => `${engine.who(...a.split('\t'), '')} ×${c}`).join(k.gray(' · '));
+      add(`  ${n + 2}. ${p.title.padEnd(lw)} ${mine.length ? `${mine.length} agent${mine.length === 1 ? '' : 's'}: ${who}` : k.gray('its steps are planned when the earlier phases are done')}`);
+      if (p.detail && phases.length > 1) add(k.gray(`     ${' '.repeat(lw)} ${short(p.detail, 80)}`));
+      for (const s of mine) {
+        if (lines >= 14) { hidden++; continue; }
+        lines++;
+        add(`     ${' '.repeat(lw)} ${k.gray(s.id.padEnd(4))}${short(s.title, tw).padEnd(tw)}  ${engine.who(s.agent, engine.stepModel(s), engine.stepEffort(s))}${s.deps.length ? k.gray(` ← ${s.deps.join(',')}`) : ''}`);
+      }
+    });
+    if (hidden) add(k.gray(`     ${' '.repeat(lw)} … ${hidden} more · View raw plan`));
+    add(`  ${phases.length + 2}. ${'Verify'.padEnd(lw)} ${k.gray(verifyText(engine))}`);
   }
   add();
   const calls = plan.steps.length * (engine.cfg.review === 'off' ? 1 : 2);

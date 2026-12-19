@@ -52,9 +52,9 @@ export const DEFAULTS = {
 // What each mode changes. Every agent call has a large fixed cost (system prompt + tools),
 // so cheaper modes mostly mean fewer calls.
 export const MODES = {
-  eco: { planEffort: 'medium', minExec: 'low', maxExec: 'medium', critique: false, review: false, maxFix: 1, parallel: 2, maxSteps: 3 },
-  normal: { planEffort: 'high', minExec: 'low', maxExec: 'xhigh', critique: false, review: false, maxFix: 2, parallel: 2, maxSteps: 6 },
-  ultra: { planEffort: 'max', minExec: 'high', maxExec: 'max', critique: true, review: true, maxFix: 3, parallel: 3, maxSteps: 10 },
+  eco: { planEffort: 'medium', minExec: 'low', maxExec: 'medium', critique: false, review: false, maxFix: 1, parallel: 2, maxSteps: 3, maxPhases: 2 },
+  normal: { planEffort: 'high', minExec: 'low', maxExec: 'xhigh', critique: false, review: false, maxFix: 2, parallel: 2, maxSteps: 6, maxPhases: 4 },
+  ultra: { planEffort: 'max', minExec: 'high', maxExec: 'max', critique: true, review: true, maxFix: 3, parallel: 3, maxSteps: 10, maxPhases: 6 },
 };
 
 const globalDir = () => process.env.ORC_HOME || path.join(os.homedir(), ORC_DIR); // ORC_HOME: tests
