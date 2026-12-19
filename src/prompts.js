@@ -66,7 +66,21 @@ Do: ${step.do}
 Done when: ${step.done}${step.roleRules ? `\nRole rules (${step.role}):\n${step.roleRules}` : ''}
 ${extra ? `\n${extra}\n` : ''}
 Rules: change only what this step needs; keep the existing style; no unrelated refactors; never start servers, watchers or interactive programs; quick checks are fine.
+If you cannot go on without information another agent has (how an earlier step shaped an API, why it chose something), you may stop early and ask instead: {"status":"question","ask":{"to":"<an earlier step id, or planner>","question":"one precise question"}}. You get the answer and run again. Ask only when reading the code cannot tell you.
 Finish with ONLY this JSON: {"status":"done"|"blocked","summary":"what you changed, 1-2 sentences","note":"blocker or follow-up, else empty","learned":["lasting facts about this project the next agents should know (a command that works, a gotcha, where something lives); usually empty"]}`;
+}
+
+// Another agent's question during a workflow, answered by the agent that did the step it asks about.
+export function answerPrompt({ task, asker, question, about }) {
+  return `You are one of several coding agents on a shared plan in the current directory.
+
+OVERALL GOAL: ${task}
+${about ? `YOU DID STEP ${about.id}: ${about.title}${about.summary ? `\nYour summary then: ${about.summary}` : ''}${about.files?.length ? `\nFiles: ${about.files.join(', ')}` : ''}` : 'YOU PLANNED this work.'}
+
+The agent on step ${asker.id} (${asker.title}) asks you:
+${question}
+
+Answer precisely and briefly from what you did and what the files show (you may read them; do not change anything). Plain text, at most 8 lines.`;
 }
 
 // Direct mode: one agent handles the request, like a chat turn. Earlier turns are passed

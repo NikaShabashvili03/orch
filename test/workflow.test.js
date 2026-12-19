@@ -293,3 +293,32 @@ test('engine.call builds its prompt (notes, vault, skills, permissions) and repo
   assert.equal(r.ok, false);
   assert.match(r.error, /not found/);
 });
+
+test('a step can ask an earlier step\'s agent a question and runs again with the answer', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'orc-ask-'));
+  const e = new Engine(dir, structuredClone(DEFAULTS));
+  const s1 = { id: 's1', title: 'API', agent: 'gemini', do: 'make api', done: 'ok', files: ['api.js'] };
+  const s2 = { id: 's2', title: 'UI', agent: 'claude', do: 'use api', done: 'ok', files: ['ui.js'] };
+  e.state = { task: 'app', plan: { steps: [s1, s2] }, status: { s1: 'done', s2: 'running' }, summaries: { s1: 'added getUser(id)' } };
+  const calls = [];
+  e.call = async (a) => {
+    calls.push(a);
+    if (a.title === 's2 asks') return { ok: true, usage: { in: 1, cached: 0, out: 1 }, ms: 1, text: 'getUser(id) returns {name, email}', agent: a.agent };
+    const answered = /ANSWER \(s1 /.test(a.prompt);
+    return { ok: true, usage: { in: 1, cached: 0, out: 1 }, ms: 1, agent: a.agent, text: answered ? '{"status":"done","summary":"used getUser"}' : '{"status":"question","ask":{"to":"s1","question":"what does getUser return?"}}' };
+  };
+  const r = await e.execStep(s2);
+  assert.equal(r.status, 'done');
+  assert.equal(r.summary, 'used getUser');
+  const ask = calls.find((c) => c.title === 's2 asks');
+  assert.equal(ask.agent, 'gemini');           // the agent that did s1 answers
+  assert.equal(ask.perm, 'plan');              // read-only
+  assert.match(ask.prompt, /added getUser\(id\)/);
+  assert.match(calls.at(-1).prompt, /returns \{name, email\}/);
+  // A step that keeps asking stops after two questions.
+  e.call = async (a) => (a.title?.endsWith('asks') ? { ok: true, usage: { in: 1, cached: 0, out: 1 }, ms: 1, text: 'no idea' } : { ok: true, usage: { in: 1, cached: 0, out: 1 }, ms: 1, text: '{"status":"question","ask":{"to":"planner","question":"?"}}' });
+  const s3 = { ...s2, id: 's3' };
+  const r3 = await e.execStep(s3);
+  assert.equal(s3.asked, 3);
+  assert.equal(r3.status, 'blocked');
+});

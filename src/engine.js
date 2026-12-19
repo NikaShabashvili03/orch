@@ -601,7 +601,13 @@ export class Engine {
     });
     if (r.agent && r.agent !== s.agent) { s.agent = r.agent; s.model = undefined; } // a limit moved it to another agent
     const j = s.direct ? {} : extractJSON(r.text) || {}; // a direct reply is plain text, like a chat
-    const status = r.ok ? (j.status === 'blocked' ? 'blocked' : 'done') : 'failed';
+    // Agents talk: a step may stop with a question for an earlier step's agent (or the planner),
+    // get the answer, and run again with it. Two questions per step at most.
+    if (r.ok && j.status === 'question' && j.ask?.question && !this.aborted && (s.asked = (s.asked || 0) + 1) <= 2) {
+      const answer = await this.answerAsk(s, j.ask, cwd);
+      if (answer) return this.execStep(s, `${extra ? `${extra}\n\n` : ''}You asked: ${j.ask.question}\nANSWER (${answer.who}): ${answer.text}`, effortOverride, cwd);
+    }
+    const status = r.ok ? (j.status === 'blocked' || j.status === 'question' ? 'blocked' : 'done') : 'failed';
     let summary = String(j.summary || (s.direct ? r.text : short(r.text, 240)) || '');
     // Facts for the next agents: "learned" in the JSON, or LEARNED: lines in a chat reply.
     let learned = arr(j.learned).map(String).filter(Boolean);
@@ -623,6 +629,24 @@ export class Engine {
     if (!r.ok && !this.aborted) log(k.red(`  ${short(r.error, 300)}`));
     else if (j.note) log(k.yellow(`  note: ${short(j.note, 300)}`));
     return { ok: r.ok, status, summary, note: j.note, error: r.error, learned };
+  }
+
+  async answerAsk(s, ask, cwd) {
+    const st = this.state;
+    const about = st.plan.steps.find((x) => x.id === String(ask.to || '').trim() && x.id !== s.id);
+    const av = available(this.cfg);
+    const agent = about && av.includes(about.agent) ? about.agent : this.plannerAgent();
+    const model = about ? about.model ?? this.execModel(agent) : agent === this.cfg.planner ? this.cfg.plannerModel || '' : '';
+    const who = about ? `${about.id} ${this.nameOf(agent, model)}` : `planner ${this.nameOf(agent, model)}`;
+    log(k.cyan(`  ⇄ ${s.id} ${this.nameOf(s.agent, this.stepModel(s))} asks ${who}: `) + short(String(ask.question), 200));
+    const r = await this.call({
+      agent, role: 'review', effort: 'low', model, side: true, perm: 'plan', cwd, title: `${s.id} asks`, label: `answer ${who}`,
+      prompt: P.answerPrompt({ task: st.task, asker: s, question: String(ask.question), about: about && { ...about, summary: st.summaries?.[about.id] } }),
+    });
+    if (!r.ok || !r.text?.trim()) { log(k.yellow(`  ⇄ no answer (${short(r.error || 'empty', 120)}); ${s.id} goes on without it`)); return null; }
+    const text = r.text.trim();
+    log(k.gray(`  ⇄ ${who}: ${short(text.replace(/\s+/g, ' '), 240)}`));
+    return { who, text };
   }
 
   // Steps in their own worktrees (copies of the project in shadow.git), merged back in order.
