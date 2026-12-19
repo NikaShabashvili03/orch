@@ -12,7 +12,7 @@ import { sh, which } from './proc.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
-export const REPO = 'NikaShabashvili03/CLI';
+export const REPO = 'NikaShabashvili03/orch';
 const API = 'https://api.github.com';
 const UA = 'orc-cli';
 const DAY = 24 * 60 * 60 * 1000;

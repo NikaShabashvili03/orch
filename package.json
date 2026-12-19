@@ -23,10 +23,10 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/NikaShabashvili03/CLI.git"
+    "url": "git+https://github.com/NikaShabashvili03/orch.git"
   },
-  "homepage": "https://github.com/NikaShabashvili03/CLI#readme",
+  "homepage": "https://github.com/NikaShabashvili03/orch#readme",
   "bugs": {
-    "url": "https://github.com/NikaShabashvili03/CLI/issues"
+    "url": "https://github.com/NikaShabashvili03/orch/issues"
   }
 }

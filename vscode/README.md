@@ -1,6 +1,6 @@
 # orc for VS Code
 
-Companion extension for the [orc](https://github.com/NikaShabashvili03/CLI) terminal CLI.
+Companion extension for the [orc](https://github.com/NikaShabashvili03/orch) terminal CLI.
 
 - **orc: Open** (`Ctrl+Shift+O`) opens (or reuses) an integrated terminal running `orc` in the workspace.
 - **orc: Run Task…** runs `orc "<task>"`; **orc: Ask (selection)** sends the selection and its file path; **orc: Continue** runs `orc --continue`.

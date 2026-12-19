@@ -1,5 +1,5 @@
 # orc installer for Windows. Safe to re-run.
-#   irm https://github.com/NikaShabashvili03/CLI/releases/latest/download/install.ps1 | iex
+#   irm https://github.com/NikaShabashvili03/orch/releases/latest/download/install.ps1 | iex
 #   .\install.ps1 [-Version 0.1.3] [-Dir <bin folder>] [-Npm] [-Source] [-NoAgents] [-NoModifyPath]
 # Installs the standalone orc.exe of the latest release (no Node needed) into
 # %LOCALAPPDATA%\orc\bin and puts it on your PATH, after checking its SHA-256.
@@ -9,7 +9,7 @@
 param(
   [string]$Version = $env:ORC_VERSION,
   [string]$Dir = $(if ($env:ORC_INSTALL_DIR) { $env:ORC_INSTALL_DIR } else { Join-Path $env:LOCALAPPDATA 'orc\bin' }),
-  [string]$Repo = $(if ($env:ORC_REPO_SLUG) { $env:ORC_REPO_SLUG } else { 'NikaShabashvili03/CLI' }),
+  [string]$Repo = $(if ($env:ORC_REPO_SLUG) { $env:ORC_REPO_SLUG } else { 'NikaShabashvili03/orch' }),
   [switch]$Npm,
   [switch]$Source,
   [switch]$NoAgents,

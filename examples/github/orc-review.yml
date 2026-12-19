@@ -26,7 +26,7 @@ jobs:
         with:
           fetch-depth: 0 # the base commit, for the diff
 
-      - uses: NikaShabashvili03/CLI@main
+      - uses: NikaShabashvili03/orch@main
         with:
           mode: review
           agents: claude # or: claude,codex (each reviews, findings are merged)

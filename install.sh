@@ -1,6 +1,6 @@
 #!/bin/sh
 # orc installer for Linux and macOS. Safe to re-run.
-#   curl -fsSL https://github.com/NikaShabashvili03/CLI/releases/latest/download/install.sh | sh
+#   curl -fsSL https://github.com/NikaShabashvili03/orch/releases/latest/download/install.sh | sh
 #   sh install.sh [--version 0.1.3] [--dir <bin folder>] [--npm] [--source] [--no-agents]
 # Installs the standalone orc binary of the latest release (no Node needed) into ~/.local/bin,
 # after checking its SHA-256. Without a binary for this machine, or with --npm, it installs the
@@ -8,7 +8,7 @@
 # Private repository: set GITHUB_TOKEN, or sign in with `gh auth login`. The token is never printed.
 set -eu
 
-REPO="${ORC_REPO_SLUG:-NikaShabashvili03/CLI}"
+REPO="${ORC_REPO_SLUG:-NikaShabashvili03/orch}"
 API="${ORC_API:-https://api.github.com}"
 VERSION="${ORC_VERSION:-}"
 DIR="${ORC_INSTALL_DIR:-$HOME/.local/bin}"

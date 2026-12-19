@@ -35,7 +35,7 @@ jobs:
         with:
           fetch-depth: 0
 
-      - uses: NikaShabashvili03/CLI@main
+      - uses: NikaShabashvili03/orch@main
         with:
           mode: fix
           agents: claude,codex

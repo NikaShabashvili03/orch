@@ -5,7 +5,7 @@
   "version": "0.1.0",
   "publisher": "orc-cli",
   "license": "MIT",
-  "repository": "https://github.com/NikaShabashvili03/CLI",
+  "repository": "https://github.com/NikaShabashvili03/orch",
   "engines": {
     "vscode": "^1.90.0"
   },

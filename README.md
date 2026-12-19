@@ -24,13 +24,13 @@ Code drives the process, not a model. A planner splits a task into steps, indepe
 **Windows (PowerShell):**
 
 ```powershell
-irm https://github.com/NikaShabashvili03/CLI/releases/latest/download/install.ps1 | iex
+irm https://github.com/NikaShabashvili03/orch/releases/latest/download/install.ps1 | iex
 ```
 
 **macOS / Linux:**
 
 ```sh
-curl -fsSL https://github.com/NikaShabashvili03/CLI/releases/latest/download/install.sh | sh
+curl -fsSL https://github.com/NikaShabashvili03/orch/releases/latest/download/install.sh | sh
 ```
 
 On Windows x64 and Linux x64 the installers download the standalone `orc` executable from the latest release (no Node needed), verify its SHA-256 and put it on your PATH (`%LOCALAPPDATA%\orc\bin` on Windows, `~/.local/bin` on Linux). On macOS and other platforms they install the npm package from the release instead (Node 20+). Windows SmartScreen may warn on first run because the executable is not code-signed. They are safe to re-run. Options: `--version`, `--dir`, `--npm`, `--no-agents` (`-Version`, `-Dir`, `-Npm`, `-NoAgents` in PowerShell).
@@ -38,14 +38,14 @@ On Windows x64 and Linux x64 the installers download the standalone `orc` execut
 **npm** (Node 20+), from a release tarball:
 
 ```sh
-npm i -g https://github.com/NikaShabashvili03/CLI/releases/download/v<version>/orc-cli-<version>.tgz
+npm i -g https://github.com/NikaShabashvili03/orch/releases/download/v<version>/orc-cli-<version>.tgz
 ```
 
 **From source:**
 
 ```sh
-git clone https://github.com/NikaShabashvili03/CLI.git
-cd CLI
+git clone https://github.com/NikaShabashvili03/orch.git
+cd orch
 npm link
 ```
 
