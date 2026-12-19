@@ -14,6 +14,7 @@ export const DEFAULTS = {
   bestOf: 0, // ultracode: N agents do each step, a judge keeps the best (0 = off, 2-4)
   notify: true, // desktop notification when work took at least notifyAfterSec
   notifyAfterSec: 30,
+  autoUpdates: true, // install orc updates in the background at start (off: DISABLE_AUTOUPDATER=1)
   vault: true, // shared memory of the agents in .orc/vault (Obsidian markdown)
   defaultMode: 'default', // mode at start (Shift+Tab cycles): default | acceptEdits | plan | auto
   solo: { agent: 'gemini', model: 'gemini-4-neon-{effort}', effort: 'medium' }, // the direct model

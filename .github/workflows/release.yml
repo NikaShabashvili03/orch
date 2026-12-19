@@ -1,0 +1,190 @@
+# Every push to main: test on Linux and Windows, then build and publish a GitHub release.
+#   version: v<package.json version> if that tag is new, else the next free patch of that
+#            major.minor (scripts/next-version.mjs). Nothing is committed back; the version is
+#            written into the built files only.
+#   assets:  standalone executables (Node SEA) for Windows x64, Linux x64, macOS arm64 and x64,
+#            the npm tarball, the VS Code extension (when vscode/ exists), install.ps1,
+#            install.sh and SHA256SUMS.
+#   skipped: pushes that only change *.md files, or whose message contains [skip release].
+name: release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  NODE_VERSION: '24'
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      release: ${{ steps.decide.outputs.release }}
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: decide
+        name: Release this push?
+        env:
+          EVENT: ${{ github.event_name }}
+          BEFORE: ${{ github.event.before }}
+          MESSAGE: ${{ github.event.head_commit.message }}
+        run: |
+          release=true
+          if [ "$EVENT" = push ]; then
+            case "$MESSAGE" in *"[skip release]"*) release=false; echo "commit message asks to skip the release" ;; esac
+            if [ "$release" = true ] && [ -n "$BEFORE" ] && ! echo "$BEFORE" | grep -qE '^0+$' && git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
+              changed="$(git diff --name-only "$BEFORE" "$GITHUB_SHA")"
+              echo "changed files:"; echo "$changed"
+              if [ -n "$changed" ] && ! echo "$changed" | grep -qvE '\.md$'; then release=false; echo "only *.md files changed"; fi
+            fi
+          fi
+          echo "release=$release" >> "$GITHUB_OUTPUT"
+      - id: version
+        name: Next version
+        run: |
+          v="$(node scripts/next-version.mjs)"
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+          echo "next version: v$v"
+
+  test:
+    needs: plan
+    if: needs.plan.outputs.release == 'true'
+    strategy:
+      fail-fast: true
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - name: Git identity for the tests that commit
+        run: |
+          git config --global user.name "orc ci"
+          git config --global user.email "ci@example.invalid"
+      - run: npm test
+
+  binaries:
+    needs: [plan, test]
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - os: windows-latest
+            targets: win-x64
+          - os: ubuntu-latest
+            targets: linux-x64
+          # Apple silicon runner; the x64 binary is built from the official x64 Node of the
+          # same version and checked under Rosetta.
+          - os: macos-latest
+            targets: macos-arm64,macos-x64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - name: Build standalone executables
+        shell: bash
+        run: node scripts/build.mjs --no-pack --sea --target "${{ matrix.targets }}" --version "${{ needs.plan.outputs.version }}"
+      - name: Smoke test
+        shell: bash
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          export ORC_HOME="$RUNNER_TEMP/orc-home" NO_COLOR=1 ORC_NO_UPDATE_CHECK=1
+          for f in dist/orc-*; do
+            case "$f" in *.tgz|*.vsix) continue ;; esac
+            if [ "$f" = dist/orc-macos-x64 ]; then
+              if arch -x86_64 /usr/bin/true 2>/dev/null; then out="$(arch -x86_64 "$f" --version)"; else echo "no Rosetta: $f not run"; continue; fi
+            else
+              out="$("$f" --version)"
+              "$f" --help > /dev/null
+            fi
+            echo "$f: $out"
+            case "$out" in *"$VERSION"*) ;; *) echo "::error::$f --version printed '$out', expected $VERSION"; exit 1 ;; esac
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bin-${{ matrix.os }}
+          path: |
+            dist/orc-*
+            !dist/orc-*.tgz
+            !dist/orc-*.vsix
+          if-no-files-found: error
+          retention-days: 3
+
+  release:
+    needs: [plan, binaries]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: bin-*
+          path: dist
+          merge-multiple: true
+      - name: npm package, installers, VS Code extension
+        shell: bash
+        run: |
+          flags=""
+          if [ -f vscode/package.json ]; then flags="--vsix"; fi
+          node scripts/build.mjs --version "${{ needs.plan.outputs.version }}" $flags
+      - name: Checksums
+        run: |
+          chmod +x dist/orc-linux-x64 dist/orc-macos-* 2>/dev/null || true
+          node scripts/build.mjs --sums
+          cat dist/SHA256SUMS
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          tag="v$VERSION"
+          if gh release view "$tag" > /dev/null 2>&1; then
+            echo "::warning::$tag already exists; nothing to publish"
+            exit 0
+          fi
+          files="$(find dist -maxdepth 1 -type f \( -name 'orc-*' -o -name 'install.ps1' -o -name 'install.sh' -o -name 'SHA256SUMS' \) | sort)"
+          echo "$files"
+          repo="$GITHUB_REPOSITORY"
+          cat > "$RUNNER_TEMP/notes.md" <<EOF
+          ## Install
+
+          Windows (PowerShell):
+          \`\`\`powershell
+          irm https://github.com/$repo/releases/latest/download/install.ps1 | iex
+          \`\`\`
+          Linux / macOS:
+          \`\`\`sh
+          curl -fsSL https://github.com/$repo/releases/latest/download/install.sh | sh
+          \`\`\`
+          With Node 20+: \`npm i -g https://github.com/$repo/releases/download/$tag/orc-cli-$VERSION.tgz\`
+
+          Already installed? \`orc update\` (orc also updates itself in the background).
+          EOF
+          gh release create "$tag" $files \
+            --target "$GITHUB_SHA" \
+            --title "orc $tag" \
+            --notes-file "$RUNNER_TEMP/notes.md" \
+            --generate-notes \
+            --latest

@@ -868,7 +868,7 @@ Reply with ONLY this JSON: {"winner": <candidate number>, "why": "one sentence"}
     const head = this.shadow.snap('orc: end');
     const n = st.plan.steps.filter((s) => st.status[s.id] === 'done').length;
     const stat = this.shadow.stat(st.base, head);
-    this.remember(st, stopped, head);
+    this.rememberVault(st, stopped, head);
     // A desktop notification when long work ends (cfg.notify, cfg.notifyAfterSec).
     const took = Date.now() - board.start;
     if (shouldNotify(took, this.cfg)) {
@@ -916,7 +916,7 @@ Reply with ONLY this JSON: {"winner": <candidate number>, "why": "one sentence"}
   }
 
   // Writes the turn or workflow into the vault, so the next agent knows what happened.
-  remember(st, stopped, head) {
+  rememberVault(st, stopped, head) {
     if (!this.vault || !st?.plan) return;
     try {
       const steps = st.plan.steps.map((s) => ({

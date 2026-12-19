@@ -21,7 +21,7 @@ import { settingsDialog } from './dialog.js';
 import { Remote, formatBoard } from './remote.js';
 import { parseLoopArgs, runLoop } from './loop.js';
 import { addSchedule, listSchedules, removeSchedule, runNow } from './schedule.js';
-import { selfUpdate, doctorFix } from './selfupdate.js';
+import { selfUpdate, doctorFix, orcVersion, autoUpdate, updateNotice } from './selfupdate.js';
 import { usageReport, usageLines } from './limits.js';
 import { interactive } from './ui.js';
 import { loadMcp } from './mcp.js';
@@ -40,9 +40,7 @@ import {
   modelsPicker, orchestratorPanel, soloEffortPanel, selectModel, modelNames, activeSummary, sessionPicker, settingsPanel,
 } from './pickers.js';
 
-export const VERSION = (() => {
-  try { return JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version; } catch { return '0.0.0'; }
-})();
+export const VERSION = orcVersion(); // works in the standalone exe too
 
 const MODE_DESC = {
   eco: 'fewest calls, low effort',
@@ -124,7 +122,7 @@ const COMMANDS = [
   { name: 'login', args: '<agent>', desc: "sign an agent in with its own login", values: (e) => agentValues(e) },
   { name: 'logout', args: '<agent>', desc: 'sign an agent out', values: (e) => agentValues(e) },
   { name: 'doctor', desc: 'check the agent CLIs, versions and logins' },
-  { name: 'update', desc: 'update agy, codex and claude' },
+  { name: 'update', args: '[orc|agents]', optional: true, desc: 'update orc (downloads the latest release) and agy, codex, claude' },
   { name: 'exit', desc: 'quit orc' },
 ];
 
@@ -655,11 +653,12 @@ async function command(engine, line) {
       log(cfg.statusLine?.command ? `Status line: ${k.cyan(cfg.statusLine.command)}` : k.gray('No status line. orc config set statusLine \'{"command":"node .orc/statusline.js"}\' — it gets JSON on stdin (cwd, model, permissionMode, workflow, session, cost) and prints one line.'));
       break;
     case 'update': case 'upgrade':
+      if (arg !== 'agents') { const u = await selfUpdate({ log }); log(k.gray(u.message || u.reason)); }
+      if (arg === 'orc') break;
       for (const n of available(cfg)) {
         log(k.gray(`Updating ${n}…`));
         await interactiveRun(binFor(n, cfg), CLI[n].update);
       }
-      { const u = await selfUpdate({ log }); log(k.gray(u.message || u.reason)); }
       break;
     case 'permissions': {
       if (PERM_MODES.includes(arg)) { engine.permMode = arg; }
@@ -1101,6 +1100,11 @@ export async function repl(engine, opts = {}) {
 
   const bindings = loadKeybindings();
   banner(engine); // not part of the saved conversation
+  // Like Claude Code: new releases install in the background; the next start uses them.
+  autoUpdate({ cfg: engine.cfg }).then((u) => {
+    const line = updateNotice(u);
+    if (line) log(u.status === 'updated' ? k.green(line) : k.gray(line));
+  }).catch(() => {});
   try { if (getRemote().paired()) startRemote(engine); } catch { /* no phone */ }
   weeklyVault(engine);
   attach(engine, session);

@@ -14,7 +14,17 @@
     "node": ">=20"
   },
   "scripts": {
-    "test": "node --test \"test/*.test.js\""
+    "test": "node --test \"test/*.test.js\"",
+    "build": "node scripts/build.mjs --sea",
+    "release:local": "node scripts/build.mjs --sea --vsix --next"
   },
-  "license": "MIT"
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/NikaShabashvili03/CLI.git"
+  },
+  "homepage": "https://github.com/NikaShabashvili03/CLI#readme",
+  "bugs": {
+    "url": "https://github.com/NikaShabashvili03/CLI/issues"
+  }
 }

@@ -239,9 +239,10 @@ async function command(name) {
     case 'mcp': await say('/mcp'); return true;
     case 'update': {
       const { selfUpdate } = await import('../src/selfupdate.js');
-      await say('/update');
-      const u = await selfUpdate({ log });
-      return !['pull-failed', 'tests-failed'].includes(u.reason);
+      const u = await selfUpdate({ log }); // Checking for updates… · Downloading vX (N MB)… · Installed vX
+      log(u.message || u.reason);
+      await say('/update agents');
+      return u.ok !== false;
     }
     case 'ci': {
       const { runCI } = await import('../src/ci.js');
