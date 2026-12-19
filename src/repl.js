@@ -2,11 +2,15 @@
 // command, "#" to add a note to memory, "@" for an agent or a file.
 // The slash commands themselves live in ./commands/*.js; this file keeps the screen, the
 // keys, the queue and the dispatcher.
+import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
+import { spawn } from 'node:child_process';
 import { AGENT_NAMES, available } from './agents.js';
 import {
-  k, tag, log, ask, setSuggester, closeInput, startScreen, stopScreen, tty, padV, visible, short, show, fmtDur,
+  k, tag, log, ask, setSuggester, closeInput, startScreen, stopScreen, tty, padV, visible, short, show, fmtDur, suspended,
 } from './ui.js';
+import { loadHistory, appendHistory, trimHistory } from './history.js';
 import { board, statusLines, panelLines } from './board.js';
 import { sh, tail } from './proc.js';
 import { refreshGeminiModels } from './models.js';
@@ -45,6 +49,27 @@ export function cycleMode(engine) {
   engine.permMode = PERM_MODES[(PERM_MODES.indexOf(engine.permMode) + 1) % PERM_MODES.length];
   return engine.permMode;
 }
+
+// Ctrl+G: the prompt in $VISUAL / $EDITOR, like Claude Code. Resolves to the edited text, or
+// null when no editor could be started.
+export async function editInEditor(text) {
+  const editor = process.env.VISUAL || process.env.EDITOR || (process.platform === 'win32' ? 'notepad' : 'vi');
+  const file = path.join(os.tmpdir(), `orc-prompt-${process.pid}-${Date.now()}.md`);
+  fs.writeFileSync(file, text);
+  try {
+    const ok = await suspended(() => new Promise((resolve) => {
+      const child = spawn(`${editor} "${file}"`, { stdio: 'inherit', shell: true });
+      child.on('error', () => resolve(false));
+      child.on('close', (code) => resolve(code === 0));
+    }));
+    return ok ? fs.readFileSync(file, 'utf8') : null;
+  } finally { try { fs.unlinkSync(file); } catch { /* gone */ } }
+}
+
+// The box and its border take the color of the mode, and of shell mode ("!").
+const BOX_TINT = { plan: (s) => k.cyan(s), auto: (s) => k.yellow(s), acceptEdits: (s) => k.mag(s) };
+export const boxTint = (engine, line) => (line.startsWith('!') ? (s) => k.mag(s) : BOX_TINT[engine.permMode] || null);
+export const mouseWanted = (cfg) => !!cfg.mouse && !process.env.ORC_DISABLE_MOUSE;
 
 export function banner(engine) {
   const team = available(engine.cfg);
@@ -162,7 +187,9 @@ export async function repl(engine, opts = {}) {
   if (!tty || !process.stdin.isTTY) return plainRepl(engine, session, opts);
 
   if (engine.cfg.theme) applyTheme(k, engine.cfg.theme);
-  const scr = startScreen();
+  const scr = startScreen({ mouse: mouseWanted(engine.cfg) });
+  scr.setHistory(loadHistory(engine.cwd));
+  trimHistory(engine.cwd);
   const statusLine = engine.cfg.statusLine?.command ? new StatusLine(engine.cfg.statusLine, engine.cwd) : null;
   const queue = [];
   let running = false;
@@ -237,11 +264,18 @@ export async function repl(engine, opts = {}) {
       return pad > 1 ? `  ${left}${' '.repeat(pad)}${right}` : `  ${left}`;
     },
     vim: () => !!engine.cfg.vim,
+    tint: (line) => boxTint(engine, line),
+    editor: (text) => editInEditor(text),
+    history: (text) => appendHistory(engine.cwd, text),
+    // Esc Esc on an empty box: the rewind menu, like Claude Code.
+    rewind: () => { if (!engine.busy) submit('/rewind'); },
     key(s, key) {
       // ~/.orc/keybindings.json can move these; the defaults are Claude Code's.
       const action = actionFor(bindings, key);
       if (action === 'workflows') { openTasks(engine); return true; }
       if (action === 'cycleMode') { cycleMode(engine); scr.render(); return true; }
+      if (action === 'models') { submit('/models'); return true; }
+      if (action === 'todos') { submit('/todos'); return true; }
       if (action === 'pasteImage' || (key.ctrl && key.name === 'v')) {
         const file = clipboardImage(path.join(engine.cwd, '.orc', 'paste'));
         if (!file) { if (action === 'pasteImage') show(k.gray('No image on the clipboard')); return action === 'pasteImage'; }

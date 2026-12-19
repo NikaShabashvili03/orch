@@ -10,6 +10,8 @@ export const DEFAULT_BINDINGS = {
   'alt+v': 'pasteImage',
   'shift+tab': 'cycleMode',
   'ctrl+l': 'clear',
+  'alt+p': 'models', // the model picker, as in Claude Code
+  'ctrl+t': 'todos', // the task list
 };
 
 const file = () => path.join(process.env.ORC_HOME || path.join(os.homedir(), ORC_DIR), 'keybindings.json');

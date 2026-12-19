@@ -73,6 +73,7 @@ export const COMMANDS = [
   { name: 'skills', desc: 'skills in .orc/skills: instructions agents load when the task needs them' },
   { name: 'theme', args: '[dark|light|colorblind|mono]', optional: true, desc: 'color theme', values: (e) => themeNames().map((t) => [t, '', (e.cfg.theme || 'dark') === t]) },
   { name: 'vim', desc: 'toggle vim mode for the input' },
+  { name: 'mouse', args: '[on|off]', optional: true, desc: 'click in the input to move the cursor (the terminal then stops selecting text by itself)', values: (e) => ['on', 'off'].map((x) => [x, '', !!e.cfg.mouse === (x === 'on')]) },
   { name: 'keybindings', desc: 'keyboard shortcuts (~/.orc/keybindings.json)' },
   { name: 'statusline', desc: 'a custom status line script, like Claude\'s' },
   { name: 'hooks', desc: 'commands run before/after steps (.orc/hooks.json)' },
@@ -195,15 +196,23 @@ ${k.bold('From the shell')}
 
 export const KEYS = `${k.bold('Keys')}
   / or @          menu · ↑↓ choose · Tab complete · Enter run · Esc hide
-  Esc             stop the running work (or clear the input)
+  Esc             stop the running work · Esc Esc clears the input (↑ brings it back), on an empty input it opens /rewind
   Shift+Tab       mode: default → ⏵⏵ accept edits → ⏸ plan mode → ⏵⏵ auto mode (asks nothing)
   Alt+V           paste an image from the clipboard ([Image #1]); @file.png attaches a file
+  Alt+P           pick the model (/models)         Ctrl+T  the task list (/todos)
   Ctrl+B          move a running workflow to the background and keep chatting
   Ctrl+O          /workflows: phases → agents → detail (x stop · r restart · p pause)
   ↓ (empty line)  focus the workflow panel under the input · Enter opens it
   Enter (working) queue the message · ↑ on an empty line edits it
-  \\ + Enter      new line (also Shift+Enter)       ↑↓ history
-  ?               these shortcuts                    Ctrl+L clear · Ctrl+C twice exits`;
+  \\ + Enter      new line · also Shift+Enter, Alt+Enter and Ctrl+J
+  ↑ ↓             move inside a multi-line input, then history · Ctrl+R searches history
+  Ctrl+A / Ctrl+E start / end of line · Alt+B / Alt+F word back / forward · Ctrl+Left/Right too
+  Ctrl+K / Ctrl+U kill to end / start of line · Ctrl+W kill word · Alt+D kill word forward
+  Ctrl+Y          yank what was killed (Alt+Y cycles older kills)
+  Ctrl+_          undo in the input             Ctrl+S  stash the text (again: restore)
+  Ctrl+G          edit the input in $EDITOR     Ctrl+L  clear the screen
+  Long pastes become [Pasted text #1 +N lines] and are sent in full · /mouse: click in the input to move the cursor
+  ?               these shortcuts                · Ctrl+C clears the input, twice exits · Ctrl+D twice exits`;
 
 export const commands = alias({
   help: () => log(HELP()),

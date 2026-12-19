@@ -16,6 +16,7 @@ export const DEFAULTS = {
   notifyAfterSec: 30,
   autoUpdates: true, // install orc updates in the background at start (off: DISABLE_AUTOUPDATER=1)
   vault: true, // shared memory of the agents in .orc/vault (Obsidian markdown)
+  mouse: false, // click in the prompt to move the cursor (while on, the terminal no longer selects text or scrolls by itself; hold Shift to select)
   defaultMode: 'default', // mode at start (Shift+Tab cycles): default | acceptEdits | plan | auto
   solo: { agent: 'gemini', model: 'gemini-4-neon-{effort}', effort: 'medium' }, // the direct model
   // Orchestrator

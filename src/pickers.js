@@ -108,7 +108,15 @@ export function fieldsPanel({ title, subtitle, rows, focus = [0, 0], onChange })
     }
     return null;
   };
-  return interactive({ render, onKey });
+  // A click on a row moves the focus to it (the title, the optional subtitle and a blank line come first).
+  const onMouse = ({ row }) => {
+    const i = row - (subtitle ? 3 : 2);
+    if (i < 0 || i >= rows.length) return null;
+    r = i;
+    f = Math.min(f, rows[r].fields.length - 1);
+    return {};
+  };
+  return interactive({ render, onKey, onMouse });
 }
 
 const effortIndex = (options, value) => {

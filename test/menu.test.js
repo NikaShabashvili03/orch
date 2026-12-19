@@ -88,8 +88,12 @@ test('screen: Esc and Ctrl+C stop work; up pulls back a queued message', async (
   busy = false;
   t.press('up');
   assert.equal(t.scr.input, 'second task');
-  t.press('escape'); // idle: clears the input
+  t.press('escape'); // idle with text: the first Esc only asks
+  assert.equal(t.scr.input, 'second task');
+  t.press('escape'); // the second clears it, and Up brings it back from history
   assert.equal(t.scr.input, '');
+  t.press('up');
+  assert.equal(t.scr.input, 'second task');
   t.scr.stop();
 });
 

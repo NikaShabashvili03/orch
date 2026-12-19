@@ -3,7 +3,7 @@
 import path from 'node:path';
 import { ADAPTERS, AGENT_NAMES, EFFORTS } from '../agents.js';
 import { MODES, savePrefs, paths } from '../config.js';
-import { k, log, tag } from '../ui.js';
+import { k, log, tag, getScreen } from '../ui.js';
 import { settingsDialog } from '../dialog.js';
 import { loadPermissions, rulesSummary } from '../permissions.js';
 import { themeNames, applyTheme } from '../theme.js';
@@ -83,6 +83,14 @@ export const commands = alias({
   vim: ({ cfg }) => {
     cfg.vim = !cfg.vim; savePrefs({ vim: cfg.vim });
     log(k.gray(cfg.vim ? 'Vim mode on: Esc for normal mode (h l w b e 0 $ x dd dw cw D C u p yy), i/a to insert, Enter sends' : 'Vim mode off'));
+  },
+  mouse: ({ cfg }, arg) => {
+    const on = arg === 'on' ? true : arg === 'off' ? false : !cfg.mouse;
+    cfg.mouse = on; savePrefs({ mouse: on });
+    getScreen()?.setMouse(on && !process.env.ORC_DISABLE_MOUSE);
+    log(k.gray(on
+      ? 'Mouse on: click in the input to move the cursor, click a menu row to take it. The terminal no longer selects text or scrolls by itself: hold Shift (Option in iTerm2) to select. /mouse off turns it off.'
+      : 'Mouse off: the terminal selects text and scrolls as usual'));
   },
   keybindings: () => {
     const b = loadKeybindings();

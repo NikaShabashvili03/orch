@@ -182,7 +182,30 @@ Type `/` for a filterable menu. `@` lists agents, `@file` mentions a file, `! cm
 | Accounts | `/login <agent>`, `/logout <agent>`, `/doctor`, `/update [orc\|agents]` |
 | Other | `/help`, `/exit` |
 
-Keys: **Esc** stops the current work (Ctrl+C too; twice on an empty input exits), **Ctrl+O** opens the workflow view, **Ctrl+B** moves the running workflow to the background, **Ctrl+L** clears the screen, `\`+Enter or Shift+Enter adds a new line. While work runs you can keep typing: Enter queues the message.
+Keys: **Esc** stops the current work (Ctrl+C too; twice on an empty input exits), **Ctrl+O** opens the workflow view, **Ctrl+B** moves the running workflow to the background, **Ctrl+L** clears the screen. While work runs you can keep typing: Enter queues the message.
+
+The input box edits like Claude Code's:
+
+| Keys | Action |
+|---|---|
+| `\`+Enter, Shift+Enter, Alt+Enter, Ctrl+J | new line |
+| ↑ ↓ (Ctrl+P, Ctrl+N) | move between lines of a multi-line input, then history |
+| Ctrl+R | search the history (Ctrl+R older, Tab edit, Enter run, Ctrl+C cancel); history is kept per project in `.orc/history.jsonl` |
+| Ctrl+A / Ctrl+E, Home / End | start / end of the line |
+| Alt+B / Alt+F, Ctrl+←/→ | word back / forward (`_ . /` separate words) |
+| Ctrl+K, Ctrl+U, Ctrl+W, Alt+D, Alt+Backspace | kill to end of line, to start of line, a word back (whitespace), a word forward, a word back |
+| Ctrl+Y, Alt+Y | yank the last kill, cycle older kills |
+| Ctrl+_ | undo |
+| Esc Esc | clear the input (↑ brings it back); on an empty input open `/rewind` |
+| Ctrl+C | clear the input; ↑ right after brings the draft back |
+| Ctrl+D twice | exit (with text it deletes the character after the cursor) |
+| Ctrl+S | stash the text; on an empty input restore it |
+| Ctrl+G, Ctrl+X Ctrl+E | edit the input in `$VISUAL` / `$EDITOR` |
+| Alt+P, Ctrl+T | `/models`, `/todos` |
+
+A paste longer than 800 characters or 3 lines becomes `[Pasted text #1 +N lines]`; the full text is sent. Invisible characters are removed when a message is sent. The box border takes the colour of the mode (plan, auto, accept edits) and of shell mode (`!`).
+
+**Mouse (off by default).** `/mouse on` (or `orc config set mouse true`) makes a click in the input move the cursor and a click on a menu row take it. While the mouse is reported to orc, the terminal stops selecting text and scrolling its history by itself (hold Shift, or Option in iTerm2, to select). `ORC_DISABLE_MOUSE=1` turns it off regardless of the setting. Mouse support has not been tested on every terminal; if it misbehaves, `/mouse off` restores the normal behaviour.
 
 ### CLI subcommands
 
@@ -388,8 +411,10 @@ node bench/run.mjs           # benchmark (spends quota)
 
 ```
 bin/orc.js        command line
-src/              engine, repl, agents, config, vault, permissions, router, limits,
-                  mcp, skills, remote, loop, schedule, selfupdate, webui, ...
+src/              engine (+ engine-extras: undo, /btw, /review, ...), repl, ui (screen),
+                  editor (the input box's text editing), rawinput (mouse, paste), history,
+                  agents, config, vault, permissions, router, limits, mcp, skills, remote,
+                  loop, schedule, selfupdate, webui, ...
 src/commands/     the slash commands, one module per group
 test/             node:test suites
 scripts/          build.mjs, release.mjs, next-version.mjs

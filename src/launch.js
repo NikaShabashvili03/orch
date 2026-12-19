@@ -64,8 +64,21 @@ export async function launchDialog({ engine, name, plan, planner, critic }) {
   let sel = 0;
   let raw = false;
   let feedback = '';
+  let drawn = 0; // lines of the last draw: the four options are the 6th to 3rd from the end
   return interactive({
-    render: (cols = 100) => launchLines({ engine, name, plan, planner, critic, sel, raw, feedback, cols }),
+    render: (cols = 100) => {
+      const lines = launchLines({ engine, name, plan, planner, critic, sel, raw, feedback, cols });
+      drawn = lines.length;
+      return lines;
+    },
+    // A click on an option answers it, as Enter would.
+    onMouse: ({ row }) => {
+      const i = row - (drawn - 6);
+      if (feedback || i < 0 || i > 3) return null;
+      sel = i;
+      if (sel === 2) { raw = !raw; return {}; }
+      return { done: ANSWERS[sel] };
+    },
     onKey: (key, s) => {
       const n = key.name;
       if (feedback) {
@@ -95,15 +108,27 @@ export async function launchDialog({ engine, name, plan, planner, critic }) {
 // or undefined without a screen (the caller then asks in plain text).
 export function choiceDialog({ title, body = [], options }) {
   let sel = 0;
+  let optTop = 0; // line of the first option in the last draw
   return interactive({
-    render: (cols = 100) => [
-      k.mag('─'.repeat(Math.min(cols - 1, 100))),
-      ` ${k.bold(title)}`,
-      ...body.flatMap((l) => wrap(l, cols - 4).map((x) => `   ${k.gray(x)}`)),
-      '',
-      ...options.map((o, i) => (i === sel ? k.cyan(` ❯ ${i + 1}. ${o.label}`) : `   ${i + 1}. ${o.label}`)),
-      k.gray('   ↑↓ select · Enter confirm · Esc cancel'),
-    ],
+    render: (cols = 100) => {
+      const head = [
+        k.mag('─'.repeat(Math.min(cols - 1, 100))),
+        ` ${k.bold(title)}`,
+        ...body.flatMap((l) => wrap(l, cols - 4).map((x) => `   ${k.gray(x)}`)),
+        '',
+      ];
+      optTop = head.length;
+      return [
+        ...head,
+        ...options.map((o, i) => (i === sel ? k.cyan(` ❯ ${i + 1}. ${o.label}`) : `   ${i + 1}. ${o.label}`)),
+        k.gray('   ↑↓ select · Enter confirm · Esc cancel'),
+      ];
+    },
+    // A click on an option chooses it.
+    onMouse: ({ row }) => {
+      const i = row - optTop;
+      return i >= 0 && i < options.length ? { done: options[i].key } : null;
+    },
     onKey: (key, s) => {
       if (key.name === 'escape') return { done: null };
       if (key.name === 'up') sel = (sel + options.length - 1) % options.length;

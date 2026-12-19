@@ -9,9 +9,15 @@ const extraDirs = {
   agy: () => [path.join(process.env.LOCALAPPDATA || '', 'agy', 'bin')],
 };
 
+// A binary that was found stays found. A miss is remembered only briefly, so an agent CLI
+// installed while orc runs (orc doctor fix, /update agents) is picked up without a restart,
+// while the footer, which asks every few frames, does not hit the disk each time.
+const MISS_TTL_MS = 5000;
 const whichCache = new Map();
+export const resetWhich = () => whichCache.clear();
 export function which(name) {
-  if (whichCache.has(name)) return whichCache.get(name);
+  const hit = whichCache.get(name);
+  if (hit && (hit.path || Date.now() - hit.at < MISS_TTL_MS)) return hit.path;
   let found = null;
   if (path.isAbsolute(name)) {
     found = fs.existsSync(name) ? name : null;
@@ -26,7 +32,7 @@ export function which(name) {
       }
     }
   }
-  whichCache.set(name, found);
+  whichCache.set(name, { path: found, at: Date.now() });
   return found;
 }
 
@@ -61,14 +67,21 @@ export function childEnv({ apiKey = false } = {}) {
   return env;
 }
 
-export function killTree(pid) {
+// Stops a process and its children. Windows: taskkill /F. Elsewhere: SIGTERM to the process
+// group, then SIGKILL after graceMs for anything that ignored it; a process that ignores
+// SIGTERM would otherwise never close and its promise would never settle.
+export function killTree(pid, { graceMs = 3000 } = {}) {
   if (!pid) return;
-  try {
-    if (win) spawnSync('taskkill', ['/pid', String(pid), '/T', '/F'], { windowsHide: true });
-    else process.kill(-pid, 'SIGTERM');
-  } catch {
-    try { process.kill(pid); } catch { /* gone */ }
+  if (win) {
+    try { spawnSync('taskkill', ['/pid', String(pid), '/T', '/F'], { windowsHide: true }); } catch { /* gone */ }
+    return;
   }
+  const send = (sig) => {
+    try { process.kill(-pid, sig); return true; } catch { /* not a group leader */ }
+    try { process.kill(pid, sig); return true; } catch { return false; }
+  };
+  if (!send('SIGTERM')) return;
+  setTimeout(() => send('SIGKILL'), graceMs).unref();
 }
 
 // Run a binary, feed `input` on stdin, call onLine for every stdout line.
@@ -120,7 +133,16 @@ export function runStream({ cmd, args, cwd, input, env, signal, timeoutMs, onLin
 export function sh(command, { cwd, timeoutMs = 300000, signal } = {}) {
   return new Promise((resolve) => {
     const t0 = Date.now();
-    const child = spawn(command, { cwd, shell: true, windowsHide: true, detached: !win, stdio: ['ignore', 'pipe', 'pipe'] });
+    // Already stopped: do not start it. An abort event never fires for a signal that is
+    // aborted before the listener is added.
+    if (signal?.aborted) { resolve({ code: -1, out: '', ms: 0, killed: 'aborted' }); return; }
+    let child;
+    try {
+      child = spawn(command, { cwd, shell: true, windowsHide: true, detached: !win, stdio: ['ignore', 'pipe', 'pipe'] });
+    } catch (e) {
+      resolve({ code: -1, out: e.message, ms: Date.now() - t0, killed: null });
+      return;
+    }
     let outText = '';
     let killed = null;
     const add = (d) => { outText = (outText + d).slice(-20000); };
