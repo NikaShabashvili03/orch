@@ -189,6 +189,39 @@ const TARGETS = {
 };
 const hostTarget = () => Object.keys(TARGETS).find((t) => TARGETS[t].platform === process.platform && TARGETS[t].arch === process.arch);
 
+// Git for Windows puts its own (msys) tar first on PATH, and it reads "C:\\..." as a remote host.
+function sysTar() {
+  const t = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'tar.exe');
+  return win && fs.existsSync(t) ? t : 'tar';
+}
+
+// A Linux distribution under WSL to try the linux-x64 binary in (not docker-desktop), or null.
+function wslDistro() {
+  if (!win || process.env.ORC_BUILD_NO_WSL) return null;
+  const r = spawnSync('wsl.exe', ['-l', '-q'], { encoding: 'utf16le', windowsHide: true, timeout: 20000 });
+  if (r.status !== 0 || !r.stdout) return null;
+  return r.stdout.replace(/\0/g, '').split(/\r?\n/).map((s) => s.trim()).find((s) => s && !/^docker-desktop/i.test(s)) || null;
+}
+
+// Run "<exe> --version" for a built target: natively, or a Linux one under WSL.
+// 'ok' | 'failed: why' | 'unverified'
+function smoke(out, id) {
+  if (id === hostTarget()) {
+    const r = spawnSync(out, ['--version'], { encoding: 'utf8', env: smokeEnv() });
+    return r.stdout.includes(VERSION) ? 'ok' : `failed: printed "${(r.stdout + r.stderr).trim()}"`;
+  }
+  if (TARGETS[id].platform === 'linux' && TARGETS[id].arch === 'x64') {
+    const distro = wslDistro();
+    if (!distro) return 'unverified';
+    const abs = path.resolve(out);
+    const linuxPath = `/mnt/${abs[0].toLowerCase()}${abs.slice(2).replace(/\\/g, '/')}`;
+    const r = spawnSync('wsl.exe', ['-d', distro, '-e', linuxPath, '--version'], { encoding: 'utf8', windowsHide: true, timeout: 120000 });
+    if (r.status === null && r.error) return 'unverified';
+    return (r.stdout || '').includes(VERSION) ? 'ok' : `failed under WSL (${distro}): "${((r.stdout || '') + (r.stderr || '')).trim().slice(0, 300)}"`;
+  }
+  return 'unverified';
+}
+
 async function fetchOk(url) {
   const r = await fetch(url, { headers: { 'User-Agent': 'orc-cli-build' } });
   if (!r.ok) fail(`GET ${url}: ${r.status}`);
@@ -216,7 +249,7 @@ async function nodeBinary(id) {
   fs.writeFileSync(arc, buf);
   const member = t.platform === 'win32' ? `${base}/node.exe` : `${base}/bin/node`;
   if (t.archive === 'zip' && !win) run('unzip', ['-q', '-o', arc, member, '-d', tmp]);
-  else run('tar', ['-xf', arc, '-C', tmp, member]);
+  else run(sysTar(), ['-xf', arc, '-C', tmp, member]);
   fs.mkdirSync(path.dirname(bin), { recursive: true });
   fs.copyFileSync(path.join(tmp, ...member.split('/')), bin);
   fs.chmodSync(bin, 0o755);
@@ -248,12 +281,16 @@ async function sea(postject, mainFile, targets) {
       else console.warn(`  warning: ${path.basename(out)} is not signed (codesign needs macOS); it will not start on Apple silicon`);
     }
     console.log(`  ${path.relative(ROOT, out)}: ${(fs.statSync(out).size / 1048576).toFixed(1)} MB`);
-    made.push(out);
-    if (id === hostTarget()) {
-      const r = spawnSync(out, ['--version'], { encoding: 'utf8', env: smokeEnv() });
-      if (!r.stdout.includes(VERSION)) fail(`${path.basename(out)} --version printed "${(r.stdout + r.stderr).trim()}", expected ${VERSION}`);
-      console.log(`  ${path.basename(out)} --version: ${r.stdout.trim()}`);
+    const check = smoke(out, id);
+    if (check.startsWith('failed')) {
+      if (id === hostTarget()) fail(`${path.basename(out)} --version ${check}, expected ${VERSION}`);
+      // A cross-built binary that does not start is left out; install.sh falls back to npm.
+      fs.rmSync(out, { force: true });
+      console.warn(`  SKIPPED ${path.basename(out)}: --version ${check}`);
+      continue;
     }
+    console.log(`  ${path.basename(out)} --version: ${check === 'ok' ? VERSION : 'not run here (cross-built)'}`);
+    made.push(out);
   }
   return made;
 }

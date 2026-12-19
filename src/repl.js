@@ -221,7 +221,9 @@ export async function repl(engine, opts = {}) {
     },
     exit,
     status: (cols, frame) => statusLines(board, cols, frame),
-    placeholder: () => (running ? '' : 'Try "fix the failing test" · / commands · @ agent or file · ! shell · # memory'),
+    placeholder: () => (running ? '' : engine.state?.paused ? 'Workflow paused · type what to change, or Enter to continue it' : 'Try "fix the failing test" · / commands · @ agent or file · ! shell · # memory'),
+    // Enter on an empty line continues a paused workflow.
+    emptySubmit: () => { if (!running && engine.state?.paused) submit('/run'); },
     footer: (w) => {
       const left = footerLeft(engine);
       // A custom status line (cfg.statusLine.command) replaces the right side, like Claude's.

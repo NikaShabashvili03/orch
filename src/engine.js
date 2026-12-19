@@ -22,7 +22,7 @@ import { loadPermissions, checkChanges, restoreFiles, guardSnapshot, guardRestor
 import { createWorktree, collectChanges, applyChanges, removeWorktree, bestOfN } from './worktree.js';
 import { loadRoles, rolesForPlanner, applyRole, runHooks } from './extend.js';
 import { getScreen, k, tag, agentColor, log, note, ask, fmtDur, fmtTok, short, usageStr, wrap } from './ui.js';
-import { board } from './board.js';
+import { board, slug } from './board.js';
 import { renderMarkdown, bullet } from './md.js';
 import { launchDialog, verifyText, choiceDialog } from './launch.js';
 
@@ -81,6 +81,8 @@ export class Engine {
   get mode() { return MODES[this.cfg.mode] || MODES.normal; }
   get busy() { return !!this.ctrl || !!this.sideCtrl; }
   get aborted() { return !!this.ctrl?.signal.aborted; }
+  // What agents are told the work is: the planner's English restatement, else the user's words.
+  goal() { return this.state?.plan?.goal || this.state?.task || ''; }
   // Esc stops what runs in front; a workflow in the background (Ctrl+B) keeps going.
   interrupt() { if (!this.bg) this.ctrl?.abort(); this.sideCtrl?.abort(); }
   // p in /workflows: stop the workflow but keep its progress; /run (or p again) continues.
@@ -301,8 +303,8 @@ export class Engine {
     });
     for (const s of steps) s.deps = s.deps.filter((d) => ids.has(d) && d !== s.id);
     return {
-      summary: String(raw.summary || ''), assumptions: arr(raw.assumptions), questions: arr(raw.questions),
-      answer: String(raw.answer || ''), steps,
+      goal: String(raw.goal || ''), summary: String(raw.summary || ''), assumptions: arr(raw.assumptions), questions: arr(raw.questions),
+      answer: String(raw.answer || ''), steps, ...(raw.unrelated === true ? { unrelated: true } : {}),
     };
   }
 
@@ -349,6 +351,10 @@ export class Engine {
 
   // ── entry points ────────────────────────────────────────────────────
   async runTask(task, opts = {}) {
+    if (this.state?.paused && !opts.quick && !opts.planOnly && !opts.agent && !opts.fresh) {
+      const r = await this.amend(task, opts);
+      if (r !== null) return r;
+    }
     this.ctrl = new AbortController();
     this.images = opts.images || []; // attached to every planner and executor call of this task
     const mark = this.session.length;
@@ -413,6 +419,8 @@ export class Engine {
         if (this.mode.critique && available(this.cfg).length > 1) plan = (await this.critique(task, plan, team)) || plan;
         if (this.aborted) return false;
 
+        // Name the workflow from the English goal before it is shown (the request may be Georgian etc.).
+        if (plan.goal && /[^\x00-\x7f]/.test(task)) board.name = slug(plan.goal);
         for (;;) {
           board.description = plan.summary || '';
           if (opts.planOnly) { this.showPlan(plan); break; }
@@ -437,6 +445,7 @@ export class Engine {
         }
       }
 
+      if (plan.goal && !plan.direct && /[^\x00-\x7f]/.test(task)) board.name = slug(plan.goal);
       this.state = {
         task, base, plan, status: {}, summaries: {}, snaps: {}, files: {}, learned: {}, reviews: [], ledger: this.session.slice(mark),
         created: new Date().toISOString(), mode: this.cfg.mode,
@@ -485,14 +494,57 @@ export class Engine {
     if (!this.state) { log(k.gray('No saved plan here.')); return false; }
     if (this.state.plan.steps.every((s) => FINISHED.has(this.state.status[s.id]))) { log(k.gray('The last plan is already finished.')); return true; }
     this.ctrl = new AbortController();
-    board.begin(this.state.task, 'orch');
+    this.beginResumed();
     try {
-      this.shadow.init();
-      board.description = this.state.plan.summary || '';
-      log(`\n${k.green('⏺')} ${k.bold(`Workflow(${board.name})`)} ${k.gray('· resumed')}`);
-      this.showPlan({ ...this.state.plan, summary: '', assumptions: [] }, this.state.status);
-      this.boardSteps();
-      return await this.execute(opts);
+      return await this.continueRun(opts, 'resumed');
+    } finally {
+      this.ctrl = null;
+      board.end();
+    }
+  }
+
+  beginResumed() {
+    board.begin(this.state.task, 'orch');
+    if (this.state.name) board.name = this.state.name;
+  }
+
+  async continueRun(opts, word) {
+    this.shadow.init();
+    this.state.paused = false;
+    this.save();
+    board.description = this.state.plan.summary || '';
+    log(`\n${k.green('⏺')} ${k.bold(`Workflow(${board.name})`)} ${k.gray(`· ${word}`)}`);
+    this.showPlan({ ...this.state.plan, summary: '', assumptions: [] }, this.state.status);
+    this.boardSteps();
+    return this.execute(opts);
+  }
+
+  // The user typed while a workflow was paused. The planner revises what is left (done steps stay)
+  // and it continues; null means the message is about something else, so it runs as a new task.
+  async amend(feedback, opts = {}) {
+    const st = this.state;
+    this.ctrl = new AbortController();
+    this.beginResumed();
+    try {
+      log(k.gray(`  ⎿  changing the paused workflow ${board.name}`));
+      const prev = { ...st.plan, paused: true, steps: st.plan.steps.map((s) => ({ ...s, status: st.status[s.id] || 'pending', result: st.summaries[s.id] || undefined })) };
+      const revised = await this.makePlan(st.task, this.team(), { prev, feedback });
+      if (this.aborted || !revised) return false;
+      if (revised.unrelated) {
+        log(k.gray('  ⎿  not about the paused workflow: running it as a new request (/run still continues the paused one)'));
+        st.paused = false;
+        this.save();
+        return null;
+      }
+      // Done steps are kept from the old plan whatever the planner returned.
+      const done = st.plan.steps.filter((s) => st.status[s.id] === 'done');
+      const doneIds = new Set(done.map((s) => s.id));
+      const rest = (revised.steps || []).filter((s) => !doneIds.has(s.id));
+      for (const s of rest) if (st.status[s.id] && st.status[s.id] !== 'done') delete st.status[s.id];
+      st.plan = { ...st.plan, ...revised, goal: revised.goal || st.plan.goal, steps: [...done, ...rest] };
+      st.amendments = [...(st.amendments || []), feedback];
+      if (!rest.length) { log(k.gray('  ⎿  nothing left to do after that change')); st.paused = false; st.finished = true; this.save(); return true; }
+      return await this.continueRun(opts, 'changed and resumed');
     } finally {
       this.ctrl = null;
       board.end();
@@ -557,7 +609,12 @@ export class Engine {
         st.files[s.id] = [...new Set([...(st.files[s.id] || []), ...mine])];
         if (results[i].learned?.length) st.learned[s.id] = results[i].learned;
       }
-      if (this.aborted) break;
+      if (this.aborted) {
+        // Esc as a step finished: keep the finished work, so a resume does not redo it.
+        for (const [i, s] of batch.entries()) if (results[i]?.status === 'done') { st.status[s.id] = 'done'; st.summaries[s.id] = results[i].summary; }
+        this.save();
+        break;
+      }
 
       const good = [];
       for (const [i, s] of batch.entries()) {
@@ -572,7 +629,7 @@ export class Engine {
       }
       if (good.length) {
         const passed = await this.verifyAndFix(good, before);
-        if (this.aborted) break;
+        if (this.aborted) { for (const s of good) st.status[s.id] = 'done'; this.save(); break; } // Esc during checks: the agent's work stays done
         if (!passed && st.plan.direct) {
           log(k.yellow('  ⎿  checks or review still fail after the fix rounds · /rewind restores the files'));
         } else if (!passed) {
@@ -618,7 +675,7 @@ export class Engine {
     const effort = effortOverride || this.stepEffort(s);
     const history = st.plan.steps.filter((x) => st.status[x.id] === 'done')
       .map((x) => `${x.id} ${x.title}${st.summaries[x.id] ? `: ${st.summaries[x.id]}` : ''}`);
-    let prompt = s.direct ? P.directPrompt({ task: s.do, convo: this.convo, plan: this.permMode === 'plan' }) : P.execPrompt({ task: st.task, step: s, history, extra });
+    let prompt = s.direct ? P.directPrompt({ task: s.do, convo: this.convo, plan: this.permMode === 'plan' }) : P.execPrompt({ task: this.goal(), step: s, history, extra });
     if (s.direct && extra) prompt += `\n\n${extra}`;
     const r = await this.call({
       agent: s.agent, role: 'exec', effort, model: s.model ?? this.execModel(s.agent), key: s.id, echo: !!s.direct,
@@ -666,7 +723,7 @@ export class Engine {
     log(k.cyan(`  ⇄ ${s.id} ${this.nameOf(s.agent, this.stepModel(s))} asks ${who}: `) + short(String(ask.question), 200));
     const r = await this.call({
       agent, role: 'review', effort: 'low', model, side: true, perm: 'plan', cwd, title: `${s.id} asks`, label: `answer ${who}`,
-      prompt: P.answerPrompt({ task: st.task, asker: s, question: String(ask.question), about: about && { ...about, summary: st.summaries?.[about.id] } }),
+      prompt: P.answerPrompt({ task: this.goal(), asker: s, question: String(ask.question), about: about && { ...about, summary: st.summaries?.[about.id] } }),
     });
     if (!r.ok || !r.text?.trim()) { log(k.yellow(`  ⇄ no answer (${short(r.error || 'empty', 120)}); ${s.id} goes on without it`)); return null; }
     const text = r.text.trim();
@@ -825,7 +882,7 @@ Reply with ONLY this JSON: {"winner": <candidate number>, "why": "one sentence"}
     const reviewer = this.cfg.reviewer !== 'auto' && team.includes(this.cfg.reviewer) ? this.cfg.reviewer : this.pickOther(team, exec);
     const r = await this.call({
       agent: reviewer, role: 'review', effort: 'high', label: `review ${this.nameOf(reviewer, '')}`, title: `Review ${batch.map((s) => s.id).join(',')}`,
-      prompt: P.reviewPrompt({ task: this.state.task, steps: batch, diff: this.shadow.diff(before, now) }),
+      prompt: P.reviewPrompt({ task: this.goal(), steps: batch, diff: this.shadow.diff(before, now) }),
     });
     const j = extractJSON(r.text) || {};
     const issues = j.ok === false ? arr(j.issues) : [];
@@ -903,7 +960,10 @@ Reply with ONLY this JSON: {"winner": <candidate number>, "why": "one sentence"}
     });
     if (stat) log(k.gray(stat.replace(/^/gm, '     ')));
     log(k.gray(`     tokens: ${ledgerLine(st.ledger)}`));
-    log(k.gray(stopped ? '     /run continues · /rewind restores the files · ctrl+o shows every agent' : '     /rewind restores the files · ctrl+o shows every agent'));
+    st.paused = stopped && !failed && st.plan.steps.some((s) => !FINISHED.has(st.status[s.id]));
+    st.name = board.name;
+    if (st.paused) log(k.yellow('     ⏸ paused · type what to change and it continues · Enter continues as is · /run edit opens the plan'));
+    else log(k.gray(stopped ? '     /run continues · /rewind restores the files · ctrl+o shows every agent' : '     /rewind restores the files · ctrl+o shows every agent'));
     st.finished = !stopped;
     this.save();
     return !stopped;

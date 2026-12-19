@@ -1,0 +1,10 @@
+#!/bin/sh
+# orc: a push of main runs the tests and builds the release here (a failure blocks the push),
+# then publishes it on GitHub in the background once the push has landed (dist/release.log).
+# No release: ORC_NO_RELEASE=1 git push, "[skip release]" in the commit message, only *.md
+# changes, or git push --no-verify. Turn the hook on once with: npm run hooks
+case "${ORC_NO_RELEASE:-}" in ''|0|false|no) ;; *) exit 0 ;; esac
+command -v node >/dev/null 2>&1 || { echo "orc: node is not on PATH; no release for this push" >&2; exit 0; }
+root="$(git rev-parse --show-toplevel 2>/dev/null)" || exit 0
+[ -f "$root/scripts/release.mjs" ] || exit 0
+exec node "$root/scripts/release.mjs" --pre-push "$1" "$2"

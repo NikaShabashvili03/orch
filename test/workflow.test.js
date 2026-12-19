@@ -349,3 +349,39 @@ test('quickTriage decides obvious requests without a model call', async () => {
   assert.equal(quickTriage('can you add a button'), '');
   assert.equal(quickTriage('address the comments'), '');
 });
+
+test('a paused workflow: a message changes what is left (done steps stay) and it continues; unrelated ones run fresh', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'orc-pause-'));
+  const e = new Engine(dir, structuredClone(DEFAULTS));
+  const s1 = { id: 's1', title: 'API', agent: 'claude', do: 'a', done: 'x', files: [] };
+  const s2 = { id: 's2', title: 'UI', agent: 'claude', do: 'b', done: 'x', files: [] };
+  e.state = { task: 'ღილაკის დამატება', plan: { goal: 'Add a button', steps: [s1, s2] }, status: { s1: 'done', s2: 'running' }, summaries: { s1: 'ok' }, snaps: {}, files: {}, paused: true, name: 'add-a-button' };
+  assert.equal(e.goal(), 'Add a button');
+  let seen;
+  e.makePlan = async (task, team, extra) => { seen = extra; return { goal: 'Add a red button', steps: [{ ...s1, title: 'CHANGED' }, { ...s2, do: 'make it red' }] }; };
+  let ran;
+  e.continueRun = async (opts, word) => { ran = word; return true; };
+  assert.equal(await e.runTask('წითელი იყოს'), true);
+  assert.equal(seen.feedback, 'წითელი იყოს');
+  assert.equal(seen.prev.paused, true);
+  assert.equal(seen.prev.steps[0].status, 'done');
+  assert.equal(e.state.plan.steps[0].title, 'API');        // the done step is kept as it was
+  assert.equal(e.state.plan.steps[1].do, 'make it red');
+  assert.equal(e.state.status.s2, undefined);              // runs again
+  assert.equal(e.state.plan.goal, 'Add a red button');
+  assert.equal(ran, 'changed and resumed');
+  assert.deepEqual(e.state.amendments, ['წითელი იყოს']);
+  // Unrelated message: the paused flag clears and it runs as a normal task.
+  e.state.paused = true;
+  e.makePlan = async () => ({ unrelated: true });
+  assert.equal(await e.amend('what is 2+2?'), null);
+  assert.equal(e.state.paused, false);
+});
+
+test('normalize keeps the English goal and the unrelated flag from the planner', () => {
+  const e = new Engine(fs.mkdtempSync(path.join(os.tmpdir(), 'orc-norm-')), structuredClone(DEFAULTS));
+  const p = e.normalize({ goal: 'Add a div function', steps: [{ id: 's1', do: 'x' }] }, ['claude'], 'claude');
+  assert.equal(p.goal, 'Add a div function');
+  assert.equal(e.normalize({ unrelated: true }, ['claude'], 'claude').unrelated, true);
+  assert.equal(p.unrelated, undefined);
+});

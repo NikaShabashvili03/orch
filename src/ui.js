@@ -272,7 +272,7 @@ export function createScreen({ input = process.stdin, output = out, prompt = tru
       q.resolve(t.trim());
       return;
     }
-    if (!t.trim()) return;
+    if (!t.trim()) { hooks.emptySubmit?.(); return; }
     if (S.history[S.history.length - 1] !== t) S.history.push(t);
     hooks.submit?.(t);
   }

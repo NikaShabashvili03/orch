@@ -1,6 +1,6 @@
 // Prompt templates. Kept short on purpose: every word here is paid for on every call.
 
-const PLAN_SHAPE = `{"summary":"one or two sentences","assumptions":[],"questions":[],"answer":"",
+const PLAN_SHAPE = `{"goal":"the task restated in English, complete and precise","summary":"one or two sentences","assumptions":[],"questions":[],"answer":"",
 "steps":[{"id":"s1","title":"short imperative","agent":"<team member>","effort":"low|medium|high|xhigh",
 "deps":[],"files":["path"],"role":"","do":"exact instructions","done":"how to tell it is finished","verify":""}]}`;
 
@@ -29,8 +29,10 @@ RULES
 - If the request is only a question, or nothing should change, return "steps":[] and the reply in "answer".
 - "questions": only for information you cannot reasonably assume and that would change the plan. Otherwise assume and list it in "assumptions".
 - Read files only when the map is not enough.
-- Write summary, titles and answer in the language of the TASK.
-${prev ? `\nPREVIOUS PLAN:\n${JSON.stringify(prev)}\nUSER FEEDBACK ON IT:\n${feedback}\nReturn the revised plan.\n` : ''}
+- LANGUAGE: the agents work in English. Write goal, summary, assumptions, titles, do, done and verify in English, whatever language the TASK is in (translate it faithfully: names, paths and quoted text stay as they are). Write only "answer" and "questions" in the language of the TASK, because the user reads those.
+${prev ? (prev.paused
+    ? `\nTHIS WORKFLOW WAS PAUSED BY THE USER. Its plan, with each step's status:\n${JSON.stringify(prev)}\nTHE USER NOW SAYS:\n${feedback}\nIf that changes or adds to this work, return the revised plan: keep every "done" step exactly as it is (same id, same fields), and revise, add or drop the others. If it is unrelated to this work (a new request or just a question), return only {"unrelated":true}.\n`
+    : `\nPREVIOUS PLAN:\n${JSON.stringify(prev)}\nUSER FEEDBACK ON IT:\n${feedback}\nReturn the revised plan.\n`) : ''}
 Reply with ONLY this JSON, no prose and no code fence:
 ${PLAN_SHAPE}`;
 }
@@ -67,6 +69,7 @@ Done when: ${step.done}${step.roleRules ? `\nRole rules (${step.role}):\n${step.
 ${extra ? `\n${extra}\n` : ''}
 Rules: change only what this step needs; keep the existing style; no unrelated refactors; never start servers, watchers or interactive programs; quick checks are fine. If a check named in the step cannot run because of project setup (for example a missing npm script), verify another way (run the test file directly), report "done" and say so in note: "blocked" is only for work you could not do.
 If you cannot go on without information another agent has (how an earlier step shaped an API, why it chose something), you may stop early and ask instead: {"status":"question","ask":{"to":"<an earlier step id, or planner>","question":"one precise question"}}. You get the answer and run again. Ask only when reading the code cannot tell you.
+Write summary, note and learned in English.
 Finish with ONLY this JSON: {"status":"done"|"blocked","summary":"what you changed, 1-2 sentences","note":"blocker or follow-up, else empty","learned":["lasting facts about this project the next agents should know (a command that works, a gotcha, where something lives); usually empty"]}`;
 }
 
