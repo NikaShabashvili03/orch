@@ -45,6 +45,7 @@ ${k.bold('Options:')}
 
 ${k.bold('Commands:')}
   ci                              GitHub Actions: review PRs, run /orc comments (examples/github)
+  ui [--port N] [--no-open]       dashboard in the browser: workflows, vault graph, stats, limits, diffs
   agents                          list agents and whether each is ready
   config [get|set|list] [key] [v] read or change settings (~/.orc/config.json)
   doctor                          check the agent CLIs, versions and logins
@@ -86,6 +87,8 @@ try {
       'session-id': { type: 'string' },
       'permission-mode': { type: 'string' },
       fix: { type: 'boolean' },
+      'no-open': { type: 'boolean' },
+      port: { type: 'string' },
       'dangerously-skip-permissions': { type: 'boolean' },
       'fork-session': { type: 'boolean' },
       cwd: { type: 'string', short: 'C' },
@@ -138,7 +141,7 @@ if (v['permission-mode']) {
 if (v['dangerously-skip-permissions']) engine.permMode = 'auto';
 if (v.plan) engine.permMode = 'plan';
 
-const COMMANDS = new Set(['schedule', 'ci', 'agents', 'config', 'doctor', 'init', 'login', 'logout', 'mcp', 'models', 'run', 'sessions', 'status', 'diff', 'undo', 'rewind', 'update']);
+const COMMANDS = new Set(['schedule', 'ci', 'ui', 'agents', 'config', 'doctor', 'init', 'login', 'logout', 'mcp', 'models', 'run', 'sessions', 'status', 'diff', 'undo', 'rewind', 'update']);
 const sub = !v.print && positionals.length && COMMANDS.has(positionals[0]) ? positionals.shift() : null;
 
 function pickSession() {
@@ -243,6 +246,15 @@ async function command(name) {
       log(u.message || u.reason);
       await say('/update agents');
       return u.ok !== false;
+    }
+    case 'ui': {
+      const { startUI } = await import('../src/webui.js');
+      const pi = process.argv.indexOf('--port');
+      const ui = await startUI({ cwd: process.cwd(), port: pi > 0 ? Number(process.argv[pi + 1]) || 0 : 0, open: !process.argv.includes('--no-open') });
+      log(`orc ui · ${ui.url}\nCtrl+C to stop`);
+      process.on('SIGINT', async () => { await ui.close(); process.exit(0); });
+      await new Promise(() => {}); // serve until Ctrl+C
+      return true;
     }
     case 'ci': {
       const { runCI } = await import('../src/ci.js');

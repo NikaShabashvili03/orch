@@ -111,6 +111,7 @@ const COMMANDS = [
   { name: 'loop', args: '[N] [every 10m] [until "cmd"|until <condition>:] <task>', desc: 'repeat a task until a check passes (or every N minutes)' },
   { name: 'schedule', args: '[add|list|remove|run]', optional: true, desc: 'recurring tasks (Windows Task Scheduler), run in auto mode', values: () => [['add', '<name> <when> -- <task>'], ['list', ''], ['remove', '<name>'], ['run', '<name>']] },
   { name: 'remote', args: '[setup|on|off|status]', optional: true, desc: 'control orc from your phone (Telegram)', values: () => [['setup', 'connect a bot'], ['on', 'start'], ['off', 'disconnect'], ['status', '']] },
+  { name: 'ui', desc: 'open the dashboard in the browser: workflows, vault graph, stats, limits, diffs' },
   { name: 'skills', desc: 'skills in .orc/skills: instructions agents load when the task needs them' },
   { name: 'theme', args: '[dark|light|colorblind|mono]', optional: true, desc: 'color theme', values: (e) => themeNames().map((t) => [t, '', (e.cfg.theme || 'dark') === t]) },
   { name: 'vim', desc: 'toggle vim mode for the input' },
@@ -623,6 +624,16 @@ async function command(engine, line) {
         log(`${tag(n)} ${k.gray(`(${n === 'gemini' ? 'agy' : n} mcp list)`)}`);
         log(r.out.length ? r.out.slice(0, 30).map((l) => `  ${l}`).join('\n') : k.gray('  no MCP servers'));
       }
+      break;
+    }
+    case 'ui': {
+      // One dashboard per orc session; it closes when orc exits.
+      if (!engine.ui) {
+        const { startUI } = await import('./webui.js');
+        engine.ui = await startUI({ cwd: engine.cwd, open: true });
+        process.once('exit', () => { try { engine.ui?.close(); } catch { /* exiting */ } });
+      }
+      log(`Dashboard: ${k.cyan(engine.ui.url)} ${k.gray('(local only, this link has its own key)')}`);
       break;
     }
     case 'skills': {
