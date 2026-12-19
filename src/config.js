@@ -44,7 +44,8 @@ export const DEFAULTS = {
     },
   },
   verify: [], // project checks run after every step that changed files
-  stepTimeoutMin: 20,
+  stepTimeoutMin: 180, // cap for one agent call (a runaway), in minutes
+  stepIdleMin: 30, // a call is stopped when it prints nothing for this long (stuck); 0 = off
   checkTimeoutMin: 5,
 };
 

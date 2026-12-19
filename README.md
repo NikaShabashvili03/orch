@@ -357,7 +357,7 @@ Settings can be changed in `/config` or with `orc config set <key> <value>`. Pre
 | `vault` | `true` | write the shared vault |
 | `notify`, `notifyAfterSec` | `true`, `30` | desktop notification |
 | `autoUpdates` | `true` | update orc in the background |
-| `stepTimeoutMin`, `checkTimeoutMin` | `20`, `5` | timeouts |
+| `stepTimeoutMin`, `stepIdleMin`, `checkTimeoutMin` | `180`, `30`, `5` | an agent call is stopped after `stepTimeoutMin` in total, or when it prints nothing for `stepIdleMin` (0 = off); a check after `checkTimeoutMin` |
 | `agents.<name>.enabled`, `.bin`, `.model`, `.strengths` | | per-agent settings |
 
 Environment variables: `ORC_HOME`, `DISABLE_AUTOUPDATER`, `ORC_NO_UPDATE_CHECK`.

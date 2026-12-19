@@ -114,3 +114,16 @@ test('childEnv drops the parent Claude session variables and a stale API key', (
     Object.assign(process.env, saved);
   }
 });
+
+test('runStream idle timeout: a process that keeps printing is not cut off, a silent one is', async () => {
+  const chatty = ['-e', 'let n=0;const t=setInterval(()=>{console.log(++n);if(n===6){clearInterval(t)}},100)'];
+  const ok = await runStream({ cmd: NODE, args: chatty, env: process.env, idleMs: 400 });
+  assert.equal(ok.killed, null);
+  assert.equal(ok.code, 0);
+
+  const silent = ['-e', 'console.log("start");setTimeout(()=>{},5000)'];
+  const t0 = Date.now();
+  const stuck = await runStream({ cmd: NODE, args: silent, env: process.env, idleMs: 300 });
+  assert.equal(stuck.killed, 'idle');
+  assert.ok(Date.now() - t0 < 3000, 'stopped well before the process would have ended');
+});

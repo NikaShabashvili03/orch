@@ -102,7 +102,7 @@ task = they want something done: files created or changed, a fix, a feature, a r
 If unsure, task.`;
 }
 
-export function directPrompt({ task, convo, plan = false }) {
+export function directPrompt({ task, convo, plan = false, ask = false }) {
   const recent = convo.length
     ? `RECENT CONVERSATION (oldest first):\n${convo.map((c) => `- user: ${c.user}\n  result (${c.agent}): ${c.reply}`).join('\n')}\n\n`
     : '';
@@ -111,7 +111,8 @@ export function directPrompt({ task, convo, plan = false }) {
 ${recent}REQUEST:
 ${task}
 
-${plan ? `PLAN MODE: do not edit, create or delete any file. Read what you need, then reply with a short plan in markdown: what you would change, file by file, and how you would check it.
+${ask ? `QUESTION: answer it from what you can see. You may read files and run read-only commands (git status, ls, process lists, log tails) to find out; do not edit, create or delete anything, and never start servers or programs. Always finish with a written answer, even a short one ("nothing is running", "I could not tell because ..."): never end on a command.
+` : plan ? `PLAN MODE: do not edit, create or delete any file. Read what you need, then reply with a short plan in markdown: what you would change, file by file, and how you would check it.
 ` : `Do what is asked. Keep changes minimal and in the existing style; never start servers, watchers or interactive programs; quick checks are fine.
 `}${plan ? 'Reply' : 'Then reply'} to the user directly, in the language of the request (markdown allowed): ${plan ? 'the plan, or the answer if it is a question' : 'the answer itself if it is a question or a request for text, otherwise what you changed in 1-3 sentences'}. No JSON, no preamble.
 If you found a lasting fact about this project that other agents should know (a command that works, a gotcha, where something lives), add it at the very end as a line "LEARNED: <fact>"; usually there is none.`;

@@ -24,13 +24,16 @@ export const ADAPTERS = {
   gemini: {
     bin: 'agy',
     label: 'Gemini · agy',
-    build({ prompt, effort, model, perm }) {
+    build({ prompt, effort, model, perm, cmds }) {
       const m = (model || 'gemini-4-neon-{effort}').replace('{effort}', fit(effort, ['low', 'medium', 'high', 'xhigh']));
-      // agy's own modes: plan (read-only) in plan mode, auto otherwise (headless agy cannot ask).
+      // agy's own modes: plan in plan mode, auto otherwise (headless agy cannot ask). Plan mode
+      // denies every shell command and still reports SUCCESS with an empty answer, so a question
+      // that needs `git status` or a process list (cmds) runs in auto; the prompt forbids edits
+      // and the engine reverts any that happen.
       return {
         model: m,
         input: null,
-        args: ['--output-format', 'stream-json', '--mode', perm === 'plan' ? 'plan' : 'auto', '--disable-slash-commands', '--model', m, `-p=${prompt}`],
+        args: ['--output-format', 'stream-json', '--mode', perm === 'plan' && !cmds ? 'plan' : 'auto', '--disable-slash-commands', '--model', m, `-p=${prompt}`],
       };
     },
     parse(ev, st, cwd) {
@@ -46,10 +49,16 @@ export const ADAPTERS = {
         if (u.step_type === 'agent_response' && u.text_delta) {
           if (st._lastStep !== u.step_index) { st.partial = ''; st._lastStep = u.step_index; }
           st.partial = (st.partial || '') + u.text_delta;
+          if (st.partial.trim()) st.lastText = st.partial; // the last step that said something
         }
       } else if (ev.event === 'result') {
         const r = ev.result || {};
-        st.text = r.response ?? st.partial ?? '';
+        // "" is a real value (agy answers SUCCESS with an empty response when a command was
+        // denied), so ?? would keep it. Fall back to the last text the agent wrote, unless the
+        // empty answer came from denied actions: then there is no answer, and runAgent says why.
+        const resp = typeof r.response === 'string' ? r.response : '';
+        st.denied = (r.denied_actions || []).map((a) => a.display_name || a.action).filter(Boolean);
+        st.text = resp.trim() ? resp : st.denied.length ? '' : st.lastText || st.partial || '';
         st.ok = r.status === 'SUCCESS';
         if (!st.ok) st.error = `${r.status}${r.error ? `: ${short(JSON.stringify(r.error), 200)}` : ''}`;
         const u = r.usage || {};
@@ -161,7 +170,11 @@ export function available(cfg) {
 }
 
 // role: 'plan' | 'exec' | 'review' (plan/review are asked not to edit; codex/claude enforce it)
-export async function runAgent(name, cfg, { prompt, role, effort, model: modelOverride, cwd, signal, timeoutMs, onActivity, perm = 'default', images = [], mcp = {}, rules = null }) {
+const minutes = (ms) => `${Math.round(ms / 6000) / 10} min`;
+
+// cmds: a question that may run read-only shell commands even in plan mode (gemini).
+// timeoutMs caps the call; idleMs stops it when it has produced no output for that long.
+export async function runAgent(name, cfg, { prompt, role, effort, model: modelOverride, cwd, signal, timeoutMs, idleMs, onActivity, perm = 'default', cmds = false, images = [], mcp = {}, rules = null }) {
   const a = ADAPTERS[name];
   const ac = cfg.agents?.[name] || {};
   const bin = binFor(name, cfg);
@@ -169,7 +182,7 @@ export async function runAgent(name, cfg, { prompt, role, effort, model: modelOv
   if (!bin) return { ok: false, error: `${ac.bin || a.bin} not found on PATH`, text: '', usage: zero, ms: 0, agent: name };
   // Images (screenshots, designs): codex takes -i files, claude and agy read the paths.
   const ia = images.length ? imageArgs(name, images) : { args: [], promptSuffix: '' };
-  const { args, input, model } = a.build({ prompt: ia.promptSuffix ? `${prompt}\n\n${ia.promptSuffix}` : prompt, role, effort, model: modelOverride || ac.model, lean: !!ac.lean, perm });
+  const { args, input, model } = a.build({ prompt: ia.promptSuffix ? `${prompt}\n\n${ia.promptSuffix}` : prompt, role, effort, model: modelOverride || ac.model, lean: !!ac.lean, perm, cmds });
   // .orc/mcp.json: the same MCP servers for claude (--mcp-config) and codex (-c mcp_servers.*); agy keeps its own.
   const m = Object.keys(mcp).length ? mcpArgs(name, mcp) : { args: [] };
   if (m.args?.length) {
@@ -196,7 +209,7 @@ export async function runAgent(name, cfg, { prompt, role, effort, model: modelOv
   const st = { text: '', ok: null, usage: null, error: null, partial: '' };
   const t0 = Date.now();
   const r = await runStream({
-    cmd: bin, args, cwd, input, env: childEnv({ apiKey: !!ac.useApiKey }), signal: sig, timeoutMs,
+    cmd: bin, args, cwd, input, env: childEnv({ apiKey: !!ac.useApiKey }), signal: sig, timeoutMs, idleMs,
     onLine: (line) => {
       if (line[0] !== '{') return;
       let ev;
@@ -212,7 +225,15 @@ export async function runAgent(name, cfg, { prompt, role, effort, model: modelOv
       }
     },
   });
-  if (r.killed) { st.ok = false; st.error = r.killed; }
+  if (r.killed) {
+    st.ok = false;
+    st.error = r.killed === 'timeout' ? `timed out after ${minutes(timeoutMs)} in total (raise stepTimeoutMin)`
+      : r.killed === 'idle' ? `no output for ${minutes(idleMs)}: the agent looks stuck (raise stepIdleMin if a single command legitimately runs that long)`
+        : r.killed;
+  } else if (st.ok && !String(st.text || '').trim() && st.denied?.length) {
+    st.ok = false;
+    st.error = `the agent needed to run a command (${[...new Set(st.denied)].join(', ')}) but commands are not allowed in this mode, so it gave no answer`;
+  }
   if (st.blocked) { st.ok = false; st.error = `stopped by orc permissions (${st.blocked.rule}): ${st.blocked.target}`; }
   if (st.ok === null) {
     st.text = st.text || st.partial;

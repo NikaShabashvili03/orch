@@ -130,7 +130,7 @@ export class Engine {
   // One agent call. It shows up as a task on the board (live block and Ctrl+O view);
   // `key` reuses a task (a step's retries and fixes), `echo` prints tool calls to the chat.
   async call(args) {
-    const { agent, role, prompt, effort: wanted, label, model, key, title, side, signal, echo, files = [], images: sideImages = [], cwd: runCwd, perm } = args;
+    const { agent, role, prompt, effort: wanted, label, model, key, title, side, signal, echo, files = [], images: sideImages = [], cwd: runCwd, perm, ask } = args;
     // Subscription limit: hand the call to another agent instead of failing.
     const tried = args.tried || [];
     if (limitedNow(agent)) {
@@ -172,7 +172,11 @@ export class Engine {
       note(`… ${label}`);
       r = await runAgent(agent, this.cfg, {
         prompt: full, role, effort, model, cwd: runCwd || this.cwd, signal: own.signal, perm: perm || this.permMode, mcp, rules, images: side ? sideImages : this.images || [],
+        cmds: !!ask,
+        // Two limits: the whole call (a cap for runaways), and silence (a stuck agent). A step that
+        // keeps working is not cut off at 20 minutes any more.
         timeoutMs: this.cfg.stepTimeoutMin * 60000,
+        idleMs: (this.cfg.stepIdleMin || 0) * 60000,
         onActivity: (a) => { board.act(it, a); if (echo) log(`${k.green('⏺')} ${a}`); },
       });
       parent?.removeEventListener('abort', relay);
@@ -369,7 +373,9 @@ export class Engine {
         const kind = await this.triage(task);
         if (this.aborted) return false;
         if (kind === 'question') {
-          opts = { ...opts, quick: true, effort: opts.effort || 'medium', perm: 'plan' };
+          // A question may need to look at the machine (git status, running processes), so it can
+          // run read-only commands; edits are forbidden by the prompt and undone afterwards.
+          opts = { ...opts, quick: true, effort: opts.effort || 'medium', perm: 'plan', ask: true };
           board.kind = 'direct';
         }
       }
@@ -391,7 +397,7 @@ export class Engine {
         plan = {
           summary: '', assumptions: [], questions: [], answer: '', direct: true,
           steps: [{
-            id: 's1', title: short(task, 80), agent, effort, fixed: true, direct: true, perm: opts.perm, model: opts.model ?? (useSolo ? solo.model || '' : ''),
+            id: 's1', title: short(task, 80), agent, effort, fixed: true, direct: true, perm: opts.perm, ask: !!opts.ask, model: opts.model ?? (useSolo ? solo.model || '' : ''),
             deps: [], files: [], do: task, done: 'the request is fully handled', verify: '',
           }],
         };
@@ -554,11 +560,11 @@ export class Engine {
   }
 
   // Planner and reviewer calls are told not to edit; agy cannot enforce that, so check.
-  guardReadOnly(base) {
+  guardReadOnly(base, who = 'the planner') {
     const now = this.shadow.snap('orc: after planning');
     const changed = this.shadow.changed(base, now);
     if (changed.length) {
-      log(k.yellow(`! the planner edited files (${changed.slice(0, 5).join(', ')}); reverting them`));
+      log(k.yellow(`! ${who} edited files (${changed.slice(0, 5).join(', ')}); reverting them`));
       this.shadow.restore(base);
     }
   }
@@ -677,12 +683,13 @@ export class Engine {
     const effort = effortOverride || this.stepEffort(s);
     const history = st.plan.steps.filter((x) => st.status[x.id] === 'done')
       .map((x) => `${x.id} ${x.title}${st.summaries[x.id] ? `: ${st.summaries[x.id]}` : ''}`);
-    let prompt = s.direct ? P.directPrompt({ task: s.do, convo: this.convo, plan: this.permMode === 'plan' }) : P.execPrompt({ task: this.goal(), step: s, history, extra });
+    let prompt = s.direct ? P.directPrompt({ task: s.do, convo: this.convo, plan: this.permMode === 'plan' && !s.ask, ask: !!s.ask }) : P.execPrompt({ task: this.goal(), step: s, history, extra });
     if (s.direct && extra) prompt += `\n\n${extra}`;
     const r = await this.call({
       agent: s.agent, role: 'exec', effort, model: s.model ?? this.execModel(s.agent), key: s.id, echo: !!s.direct,
-      label: `${s.direct ? '' : `${s.id} `}${this.nameOf(s.agent, this.stepModel(s))}·${effort}`, prompt, files: s.files || [], cwd, perm: s.perm,
+      label: `${s.direct ? '' : `${s.id} `}${this.nameOf(s.agent, this.stepModel(s))}·${effort}`, prompt, files: s.files || [], cwd, perm: s.perm, ask: !!s.ask,
     });
+    if (s.ask && this.state?.base) this.guardReadOnly(this.state.base, 'the agent'); // agy cannot be held read-only in auto mode
     if (r.agent && r.agent !== s.agent) { s.agent = r.agent; s.model = undefined; } // a limit moved it to another agent
     const j = s.direct ? {} : extractJSON(r.text) || {}; // a direct reply is plain text, like a chat
     // Agents talk: a step may stop with a question for an earlier step's agent (or the planner),
@@ -705,6 +712,8 @@ export class Engine {
     if (s.direct) {
       // Chat-like output: the reply itself (markdown), then a quiet status line.
       if (summary && r.ok) log(`\n${bullet(renderMarkdown(summary.trim()))}`);
+      // Never silent: an answer that came back empty is said out loud.
+      else if (r.ok && !this.aborted) log(k.yellow('  ⎿  The agent finished without a written answer. Ask again, or say what to look at.'));
       if (!this.aborted) log(k.gray(`  ⎿  ${this.nameOf(s.agent, this.stepModel(s))}·${effort} · ${fmtDur(r.ms)} · ${usageStr(r.usage)}`));
     } else {
       log(`${status === 'done' ? k.green('✔') : k.red('✖')} ${k.bold(s.id)} ${s.title} ${this.who(s.agent, this.stepModel(s), effort)} ${k.gray('·')} ${meta(fmtDur(r.ms), usageStr(r.usage))}`);

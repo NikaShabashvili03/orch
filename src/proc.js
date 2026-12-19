@@ -85,7 +85,9 @@ export function killTree(pid, { graceMs = 3000 } = {}) {
 }
 
 // Run a binary, feed `input` on stdin, call onLine for every stdout line.
-export function runStream({ cmd, args, cwd, input, env, signal, timeoutMs, onLine }) {
+// timeoutMs caps the whole run; idleMs stops a run that has gone silent (no output for that
+// long), so a step that is still working is not cut off by the cap meant for a stuck one.
+export function runStream({ cmd, args, cwd, input, env, signal, timeoutMs, idleMs, onLine }) {
   return new Promise((resolve) => {
     const { cmd: exe, pre, shell } = launcher(cmd);
     let child;
@@ -103,6 +105,14 @@ export function runStream({ cmd, args, cwd, input, env, signal, timeoutMs, onLin
     let done = false;
     const kill = (why) => { if (!done && !killed) { killed = why; killTree(child.pid); } };
     const timer = timeoutMs ? setTimeout(() => kill('timeout'), timeoutMs) : null;
+    // Any output, on stdout or stderr, shows the process is alive and restarts the idle clock.
+    let idle = null;
+    const bump = () => {
+      if (!idleMs || done) return;
+      clearTimeout(idle);
+      idle = setTimeout(() => kill('idle'), idleMs);
+    };
+    bump();
     const onAbort = () => kill('aborted');
     if (signal?.aborted) onAbort();
     signal?.addEventListener('abort', onAbort, { once: true });
@@ -111,16 +121,18 @@ export function runStream({ cmd, args, cwd, input, env, signal, timeoutMs, onLin
     child.stdout.setEncoding('utf8');
     child.stderr.setEncoding('utf8');
     child.stdout.on('data', (d) => {
+      bump();
       buf += d;
       let i;
       while ((i = buf.indexOf('\n')) >= 0) { emit(buf.slice(0, i).trim()); buf = buf.slice(i + 1); }
     });
-    child.stderr.on('data', (d) => { err = (err + d).slice(-4000); });
+    child.stderr.on('data', (d) => { bump(); err = (err + d).slice(-4000); });
     child.stdin.on('error', () => {});
     child.on('error', (e) => { err += e.message; });
     child.on('close', (code) => {
       done = true;
       clearTimeout(timer);
+      clearTimeout(idle);
       signal?.removeEventListener('abort', onAbort);
       emit(buf.trim());
       resolve({ code, stderr: err, killed });
