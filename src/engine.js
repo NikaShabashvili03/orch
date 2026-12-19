@@ -1,0 +1,1059 @@
+// The workflow, run by code rather than by any model:
+// plan → (critique) → approve → execute steps (parallel where safe) → verify → fix → review → summary.
+import fs from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import path from 'node:path';
+import os from 'node:os';
+import { runAgent, available, extractJSON, EFFORTS } from './agents.js';
+import { MODES } from './config.js';
+import { repoMap } from './repo.js';
+import { Shadow } from './snapshot.js';
+import { sh, tail } from './proc.js';
+import * as P from './prompts.js';
+import { catalog, fitEffort, modelLabel } from './models.js';
+import { memoryText } from './memory.js';
+import { Vault } from './vault.js';
+import { notify, shouldNotify } from './notify.js';
+import { isLimitError, markLimited, limitedNow, limitedUntil, fallbackAgent, recordCall } from './limits.js';
+import { loadHistory, applyRouter, routerNote } from './router.js';
+import { loadSkills, skillsIndex, matchSkills, inlineSkills } from './skills.js';
+import { loadMcp } from './mcp.js';
+import { loadPermissions, checkChanges, restoreFiles, guardSnapshot, guardRestore, promptNote } from './permissions.js';
+import { createWorktree, collectChanges, applyChanges, removeWorktree, bestOfN } from './worktree.js';
+import { loadRoles, rolesForPlanner, applyRole, runHooks } from './extend.js';
+import { getScreen, k, tag, agentColor, log, note, ask, fmtDur, fmtTok, short, usageStr, wrap } from './ui.js';
+import { board } from './board.js';
+import { renderMarkdown, bullet } from './md.js';
+import { launchDialog, verifyText, choiceDialog } from './launch.js';
+
+const FINISHED = new Set(['done', 'skipped']);
+const arr = (v) => (Array.isArray(v) ? v.map(String).filter(Boolean) : []);
+const idx = (e) => EFFORTS.indexOf(e);
+const clampEffort = (e, min, max) => EFFORTS[Math.min(Math.max(idx(e) < 0 ? 1 : idx(e), idx(min)), idx(max))];
+const bump = (e) => EFFORTS[Math.min(idx(e) + 1, EFFORTS.length - 1)];
+const normPath = (f) => f.replace(/\\/g, '/').replace(/^\.\//, '').toLowerCase();
+const meta = (...parts) => k.gray(parts.filter(Boolean).join(' · '));
+
+export const PERM_MODES = ['default', 'acceptEdits', 'plan', 'auto'];
+
+export class Engine {
+  constructor(cwd, cfg) {
+    this.cwd = cwd;
+    this.cfg = cfg;
+    this.shadow = new Shadow(cwd);
+    // Shared memory between agents: an Obsidian vault in .orc/vault (see vault.js).
+    this.vault = cfg.vault === false ? null : new Vault(cwd);
+    this.stateFile = path.join(cwd, '.orc', 'state.json');
+    this.state = this.load();
+    this.session = []; // every agent call made in this process
+    this.only = null; // restrict the team to one agent
+    this.ctrl = null;
+    this.seq = 0;
+    this.convo = []; // short summaries of recent turns, passed to direct-mode prompts
+    // Permission mode, cycled with Shift+Tab as in Claude Code: default · acceptEdits · plan · auto.
+    this.permMode = PERM_MODES.includes(cfg.defaultMode) ? cfg.defaultMode : 'default';
+    if (cfg.run === 'plan') { cfg.run = 'orch'; this.permMode = 'plan'; } // older configs
+    this.autoRetried = new Set();
+  }
+  // auto mode never asks anything; accept edits skips the "Run workflow?" dialog.
+  get noAsk() { return this.permMode === 'auto'; }
+  get noLaunchDialog() { return this.permMode === 'auto' || this.permMode === 'acceptEdits'; }
+
+  get mode() { return MODES[this.cfg.mode] || MODES.normal; }
+  get busy() { return !!this.ctrl || !!this.sideCtrl; }
+  get aborted() { return !!this.ctrl?.signal.aborted; }
+  // Esc stops what runs in front; a workflow in the background (Ctrl+B) keeps going.
+  interrupt() { if (!this.bg) this.ctrl?.abort(); this.sideCtrl?.abort(); }
+  // p in /workflows: stop the workflow but keep its progress; /run (or p again) continues.
+  pause() { this.ctrl?.abort(); }
+
+  // Agents that may execute steps: one forced executor, or the whole team.
+  team() {
+    const av = available(this.cfg);
+    if (this.only) return av.filter((a) => a === this.only);
+    const ex = this.cfg.executor;
+    if (ex && ex !== 'auto' && av.includes(ex)) return [ex];
+    return av;
+  }
+  plannerAgent() {
+    const av = available(this.cfg);
+    if (this.only && av.includes(this.only)) return this.only;
+    return av.includes(this.cfg.planner) ? this.cfg.planner : av[0];
+  }
+  pickOther(team, not) { return ['claude', 'codex', 'gemini'].find((a) => team.includes(a) && a !== not) || not; }
+  execModel(agent) { return this.cfg.executor === agent ? this.cfg.executorModel || '' : ''; }
+  // The model a step runs on, and how it is shown: "Gemini Neon·xhigh", not "gemini·xhigh".
+  stepModel(s) { return (s.model ?? this.execModel(s.agent)) || this.cfg.agents[s.agent]?.model || ''; }
+  who(agent, model, effort) {
+    const id = model || this.cfg.agents[agent]?.model || '';
+    return `${agentColor(agent, modelLabel(agent, id))}${effort ? k.gray(`·${effort}`) : ''}`;
+  }
+  nameOf(agent, model) { return modelLabel(agent, model || this.cfg.agents[agent]?.model || ''); }
+  stepEffort(s) {
+    if (s.fixed) return s.effort;
+    if (this.cfg.effort && this.cfg.effort !== 'auto') return this.cfg.effort;
+    return clampEffort(s.effort, this.mode.minExec, this.mode.maxExec);
+  }
+
+  load() {
+    try { return JSON.parse(fs.readFileSync(this.stateFile, 'utf8')); } catch { return null; }
+  }
+  save() {
+    if (!this.state) return;
+    fs.mkdirSync(path.dirname(this.stateFile), { recursive: true });
+    fs.writeFileSync(this.stateFile, JSON.stringify(this.state, null, 1));
+  }
+
+  // One agent call. It shows up as a task on the board (live block and Ctrl+O view);
+  // `key` reuses a task (a step's retries and fixes), `echo` prints tool calls to the chat.
+  async call(args) {
+    const { agent, role, prompt, effort: wanted, label, model, key, title, side, signal, echo, files = [], images: sideImages = [], cwd: runCwd, perm } = args;
+    // Subscription limit: hand the call to another agent instead of failing.
+    const tried = args.tried || [];
+    if (limitedNow(agent)) {
+      const next = fallbackAgent(agent, available(this.cfg).filter((a) => a !== agent && !tried.includes(a)));
+      if (next) {
+        log(k.yellow(`  ⎿  ${this.nameOf(agent, model)} is at its subscription limit · using ${this.nameOf(next, '')}`));
+        return this.call({ ...args, agent: next, model: '', tried: [...tried, agent] });
+      }
+    }
+    // Some models lack the top levels (Gemini Carbon has no xhigh): use the nearest one below.
+    const id0 = model || this.cfg.agents[agent]?.model;
+    const known = id0 && catalog([agent]).find((e) => e.model === id0);
+    const effort = known ? fitEffort(wanted, known.efforts) : wanted;
+    const it = key ? board.pending(key, { title: title || label, agent, role }) : board.add({ title: title || label, agent, role, side });
+    const notes = memoryText(this.cwd);
+    let vault = '';
+    try { vault = side ? '' : this.vault?.context(files) || ''; } catch { /* the vault is a help, never a blocker */ }
+    let rules = null;
+    try { rules = loadPermissions(this.cwd); } catch { /* defaults only inside permissions.js */ }
+    const pnote = rules ? promptNote(rules) : '';
+    // Skills (.orc/skills/*/SKILL.md): an index always, the full text when the task names one.
+    let skills = '';
+    try {
+      const sk = side ? [] : loadSkills(this.cwd);
+      if (sk.length) skills = [inlineSkills(matchSkills(sk, `${this.state?.task || ''} ${title || ''}`)), skillsIndex(sk)].filter(Boolean).join('\n\n');
+    } catch { /* optional */ }
+    const full = `${notes ? `PROJECT NOTES (ORC.md, follow them):\n${notes}\n\n` : ''}${vault ? `SHARED MEMORY (what earlier agents did and learned):\n${vault}\n\n` : ''}${skills ? `${skills}\n\n` : ''}${pnote ? `${pnote}\n\n` : ''}${prompt}`;
+    let mcp = {};
+    try { mcp = loadMcp(this.cwd); } catch { /* bad file */ }
+    const parent = signal || this.ctrl?.signal;
+    let r;
+    // Each agent has its own stop switch, so /workflows can stop (x) or restart (r) one agent.
+    for (;;) {
+      const own = new AbortController();
+      const relay = () => own.abort();
+      parent?.addEventListener('abort', relay, { once: true });
+      if (parent?.aborted) own.abort();
+      board.run(it, { agent, effort, role, prompt, model: (id0 || '').replace('{effort}', effort), ctrl: own });
+      note(`… ${label}`);
+      r = await runAgent(agent, this.cfg, {
+        prompt: full, role, effort, model, cwd: runCwd || this.cwd, signal: own.signal, perm: perm || this.permMode, mcp, rules, images: side ? sideImages : this.images || [],
+        timeoutMs: this.cfg.stepTimeoutMin * 60000,
+        onActivity: (a) => { board.act(it, a); if (echo) log(`${k.green('⏺')} ${a}`); },
+      });
+      parent?.removeEventListener('abort', relay);
+      const restart = it.restartReq && !parent?.aborted;
+      const stopped = it.stopReq && !parent?.aborted;
+      const aborted = parent?.aborted;
+      board.done(it, {
+        status: r.ok ? 'done' : aborted ? 'cancelled' : 'failed', output: prettyResult(r.text),
+        error: r.ok ? '' : restart ? 'restarted' : stopped ? 'stopped from /workflows' : aborted ? 'interrupted' : r.error, usage: r.usage, model: r.model || it.model,
+      });
+      if (!restart) {
+        if (stopped) r = { ...r, ok: false, error: 'stopped from /workflows' };
+        break;
+      }
+      this.session.push({ agent, role, effort, model: r.model, ms: r.ms, ...r.usage, cost: r.cost, ok: false });
+    }
+    const entry = { agent, role, effort, model: r.model, ms: r.ms, ...r.usage, cost: r.cost, ok: r.ok };
+    this.session.push(entry);
+    this.state?.ledger?.push(entry);
+    try { recordCall({ agent, model: r.model, role, usage: r.usage, ms: r.ms, ok: r.ok, project: this.cwd }); } catch { /* stats only */ }
+    if (!r.ok && !parent?.aborted && !it.stopReq) {
+      const lim = isLimitError(agent, `${r.error || ''}\n${r.text || ''}`);
+      if (lim.limited || limitedNow(agent)) {
+        const until = lim.limited ? markLimited(agent, lim.resetsAt) : limitedUntil(agent);
+        const next = fallbackAgent(agent, available(this.cfg).filter((a) => a !== agent && !tried.includes(a)));
+        log(k.yellow(`  ⎿  ${this.nameOf(agent, model)} hit its subscription limit${until ? ` (until ${new Date(until).toLocaleTimeString()})` : ''}${next ? ` · retrying with ${this.nameOf(next, '')}` : ' · no other agent available'}`));
+        if (next) return this.call({ ...args, agent: next, model: '', tried: [...tried, agent] });
+      }
+    }
+    return { ...r, agent };
+  }
+
+  // Telegram (/remote): the question goes to the phone too; whichever answers first wins.
+  async withPhone(local, text, options) {
+    const r = this.remote;
+    if (!r?.paired?.()) return local;
+    const phone = r.ask(text, options).then((v) => v ?? new Promise(() => {})).catch(() => new Promise(() => {}));
+    const win = await Promise.race([local.then((v) => ({ v, from: 'here' })), phone.then((v) => ({ v, from: 'phone' }))]);
+    if (win.from === 'phone') {
+      getScreen()?.cancelCapture(win.v);
+      log(k.gray(`  ⎿  answered from the phone: ${options.find((o) => o.key === win.v)?.label || win.v}`));
+    }
+    return win.v;
+  }
+
+  // Model router (router.js): this project's history decides which model gets each step.
+  routerHint(team) {
+    if ((this.cfg.router || 'auto') === 'off') return '';
+    try { return routerNote(this.history = loadHistory({ cwd: this.cwd }), team); } catch { return ''; }
+  }
+  route(plan, team) {
+    if ((this.cfg.router || 'auto') !== 'auto' || plan.direct) return;
+    try {
+      let limits = {};
+      try { limits = JSON.parse(fs.readFileSync(path.join(process.env.ORC_HOME || path.join(os.homedir(), '.orc'), 'limits.json'), 'utf8')); } catch { /* none yet */ }
+      const changes = applyRouter(plan.steps, { team, history: this.history || loadHistory({ cwd: this.cwd }), limits }, this.cfg);
+      for (const c of changes) {
+        const s = plan.steps.find((x) => x.id === c.id);
+        log(k.gray(`  ⎿  router: ${c.id} → ${this.nameOf(s.agent, this.stepModel(s))} · ${c.reason}`));
+      }
+    } catch (e) { if (process.env.ORC_DEBUG) log(k.gray(`router: ${e.message}`)); }
+  }
+
+  // A cheap, quick call (Claude Haiku when there is Claude) that says question or task.
+  async triage(task) {
+    const av = available(this.cfg);
+    const agent = av.includes(this.cfg.triageAgent) ? this.cfg.triageAgent : ['claude', 'gemini', 'codex'].find((a) => av.includes(a));
+    if (!agent) return 'task';
+    const model = this.cfg.triageModel || (agent === 'claude' ? 'haiku' : '');
+    const r = await this.call({
+      agent, role: 'review', effort: 'low', model, side: true, perm: 'plan',
+      title: 'Triage', label: `triage ${this.nameOf(agent, model)}`, prompt: P.triagePrompt({ task, convo: this.convo }),
+    });
+    const w = String(r.text || '').toLowerCase();
+    const kind = r.ok && /\bquestion\b/.test(w) && !/\btask\b/.test(w) ? 'question' : 'task';
+    if (!this.aborted) log(k.gray(`  ⎿  ${kind === 'question' ? 'Question · answering directly' : 'Task · planning a workflow'} · triage ${this.nameOf(agent, model)} · ${fmtDur(r.ms)}`));
+    return kind;
+  }
+
+  // ── planning ────────────────────────────────────────────────────────
+  async makePlan(task, team, extra = {}) {
+    const planner = this.plannerAgent();
+    const effort = this.cfg.plannerEffort || this.mode.planEffort;
+    const model = planner === this.cfg.planner ? this.cfg.plannerModel || '' : '';
+    const prompt = P.planPrompt({
+      task, cwd: this.cwd, map: repoMap(this.cwd), cfg: this.cfg, members: team, mode: this.mode,
+      verify: this.cfg.verify || [], roles: [rolesForPlanner(this.roles = loadRoles(this.cwd)), this.routerHint(team)].filter(Boolean).join('\n\n'), ...extra,
+    });
+    const r = await this.call({ agent: planner, role: 'plan', prompt, effort, model, key: 'plan', title: 'Plan', label: `plan ${this.nameOf(planner, model)}·${effort}` });
+    if (this.aborted) return null;
+    const raw = extractJSON(r.text);
+    if (!raw) {
+      log(k.red(`✖ planner ${planner} ${r.ok ? 'did not return a plan' : `failed: ${short(r.error, 300)}`}`));
+      if (r.text) log(k.dim(short(r.text, 400)));
+      return null;
+    }
+    log(`${k.green('⏺')} ${k.bold('Plan')} ${this.who(planner, model, effort)} ${k.gray('·')} ${meta(fmtDur(r.ms), usageStr(r.usage))}`);
+    return this.normalize(raw, team, team.includes(planner) ? planner : team[0]);
+  }
+
+  normalize(raw, team, fallback) {
+    const ids = new Set();
+    const roles = this.roles || [];
+    const steps = (Array.isArray(raw.steps) ? raw.steps : []).map((s, i) => {
+      let id = String(s.id || `s${i + 1}`).replace(/\s+/g, '');
+      if (ids.has(id)) id = `s${i + 1}`;
+      ids.add(id);
+      // A role from .orc/agents/<name>.md decides the agent, model and effort of its steps.
+      const role = s.role && roles.find((r) => r.name === s.role);
+      const r = role ? applyRole({ role: s.role }, roles) : {};
+      return {
+        id,
+        title: short(s.title || s.do || id, 120),
+        agent: team.includes(r.agent) ? r.agent : team.includes(s.agent) ? s.agent : fallback,
+        effort: EFFORTS.includes(r.effort) ? r.effort : EFFORTS.includes(s.effort) ? s.effort : 'medium',
+        ...(role ? { role: role.name, roleRules: r.roleRules || '', fixed: EFFORTS.includes(r.effort) } : {}),
+        ...(role && r.model && team.includes(r.agent) ? { model: r.model } : {}),
+        deps: arr(s.deps),
+        files: arr(s.files),
+        do: String(s.do || s.title || ''),
+        done: String(s.done || 'the step is complete'),
+        verify: typeof s.verify === 'string' ? s.verify.trim() : '',
+      };
+    });
+    for (const s of steps) s.deps = s.deps.filter((d) => ids.has(d) && d !== s.id);
+    return {
+      summary: String(raw.summary || ''), assumptions: arr(raw.assumptions), questions: arr(raw.questions),
+      answer: String(raw.answer || ''), steps,
+    };
+  }
+
+  async critique(task, plan, team) {
+    const critic = this.pickOther(available(this.cfg), this.plannerAgent());
+    this.critic = critic;
+    const r = await this.call({
+      agent: critic, role: 'plan', effort: 'high', label: `plan review ${critic}`, key: 'critique', title: 'Plan review',
+      prompt: P.critiquePrompt({ task, plan, cfg: this.cfg, members: team }),
+    });
+    if (this.aborted) return null;
+    const raw = extractJSON(r.text);
+    if (!raw || !Array.isArray(raw.steps) || !raw.steps.length) {
+      log(k.yellow(`! plan review by ${critic} was unusable; keeping the plan`));
+      return null;
+    }
+    const issues = arr(raw.issues);
+    log(`${k.green('⏺')} ${k.bold('Plan review')} ${this.who(critic, '', 'high')} ${k.gray('·')} ${meta(fmtDur(r.ms), usageStr(r.usage), issues.length ? '' : 'no changes')}`);
+    for (const i of issues) log(k.gray(`  · ${short(i, 200)}`));
+    return issues.length ? this.normalize(raw, team, team[0]) : null;
+  }
+
+  // The transcript line when a workflow starts, like a Claude Code tool call.
+  workflowStart(plan) {
+    const n = plan.steps.length;
+    log(`\n${k.green('⏺')} ${k.bold(`Workflow(${board.name})`)}`);
+    const w = Math.max(40, (process.stdout.columns || 100) - 7);
+    if (plan.summary) wrap(plan.summary, w).forEach((l, i) => log(`${i ? '     ' : `  ${k.gray('⎿')}  `}${l}`));
+    log(k.gray(`${plan.summary ? '     ' : '  ⎿  '}Plan ✔ → Execute · ${n} agent${n === 1 ? '' : 's'} → Verify · ${verifyText(this)}`));
+    this.showPlan({ ...plan, summary: '', assumptions: [] });
+    log(k.gray('     ↓ to manage · ctrl+o /workflows · esc to interrupt'));
+  }
+
+  showPlan(plan, status = {}) {
+    if (plan.summary) log(`  ${plan.summary}`);
+    for (const a of plan.assumptions || []) log(k.gray(`  · ${a}`));
+    const w = Math.min(Math.max(10, ...plan.steps.map((s) => s.title.length)), 56);
+    for (const s of plan.steps) {
+      const st = status[s.id];
+      const box = st === 'done' ? k.green('☒') : st === 'skipped' ? k.gray('⊘') : st === 'failed' ? k.red('☒') : '☐';
+      log(`  ${box} ${k.bold(s.id.padEnd(3))} ${short(s.title, 56).padEnd(w)}  ${this.who(s.agent, this.stepModel(s), this.stepEffort(s))}${s.deps.length ? k.gray(` ← ${s.deps.join(',')}`) : ''}`);
+    }
+  }
+
+  // ── entry points ────────────────────────────────────────────────────
+  async runTask(task, opts = {}) {
+    this.ctrl = new AbortController();
+    this.images = opts.images || []; // attached to every planner and executor call of this task
+    const mark = this.session.length;
+    board.begin(task, opts.quick ? 'direct' : 'orch');
+    this.lastReply = '';
+    try {
+      // Triage, before a workflow: a question gets a direct answer, only real work becomes a
+      // workflow (and only that pays for ultracode).
+      if (!opts.quick && !opts.planOnly && !opts.agent && !opts.noTriage && this.cfg.triage !== 'off') {
+        const kind = await this.triage(task);
+        if (this.aborted) return false;
+        if (kind === 'question') {
+          opts = { ...opts, quick: true, effort: opts.effort || 'medium', perm: 'plan' };
+          board.kind = 'direct';
+        }
+      }
+      const team = opts.agent ? available(this.cfg).filter((a) => a === opts.agent) : this.team();
+      if (!team.length) {
+        log(k.red(`✖ no agent available${opts.agent ? ` named ${opts.agent}` : ''}. See /agents.`));
+        return false;
+      }
+      if (!this.shadow.init()) log(k.yellow('! git is not available: checkpoints and undo are off'));
+      const base = this.shadow.snap(`orc: base · ${short(task, 60)}`);
+      let plan;
+
+      if (opts.quick) {
+        // Direct: the model chosen in /models (or @agent) handles the request in one call.
+        const solo = this.cfg.solo || {};
+        const useSolo = !opts.agent && !this.only && available(this.cfg).includes(solo.agent);
+        const agent = opts.agent || (useSolo ? solo.agent : this.plannerAgent());
+        const effort = opts.effort || (useSolo ? solo.effort || 'medium' : this.cfg.effort !== 'auto' ? this.cfg.effort : 'medium');
+        plan = {
+          summary: '', assumptions: [], questions: [], answer: '', direct: true,
+          steps: [{
+            id: 's1', title: short(task, 80), agent, effort, fixed: true, direct: true, perm: opts.perm, model: opts.model ?? (useSolo ? solo.model || '' : ''),
+            deps: [], files: [], do: task, done: 'the request is fully handled', verify: '',
+          }],
+        };
+      } else {
+        plan = await this.makePlan(task, team);
+        if (!plan) return false;
+        this.route(plan, team);
+        this.guardReadOnly(base);
+        if (plan.questions.length && !opts.yes && !this.noAsk) {
+          const answers = [];
+          for (const q of plan.questions) {
+            const a = await ask(`${k.cyan('?')} ${q}\n  ${k.gray('›')} `);
+            if (a === null) return false;
+            if (a) answers.push(`${q} → ${a}`);
+          }
+          if (answers.length) {
+            plan = await this.makePlan(task, team, { answers: answers.join('\n') });
+            if (!plan) return false;
+          }
+        }
+        if (!plan.steps.length) {
+          this.lastReply = plan.answer || plan.summary || '(nothing to do)';
+          log(`\n${bullet(renderMarkdown(this.lastReply))}`);
+          return true;
+        }
+        this.critic = '';
+        if (this.mode.critique && available(this.cfg).length > 1) plan = (await this.critique(task, plan, team)) || plan;
+        if (this.aborted) return false;
+
+        for (;;) {
+          board.description = plan.summary || '';
+          if (opts.planOnly) { this.showPlan(plan); break; }
+          if (opts.yes || this.autoApprove || this.noLaunchDialog) { this.workflowStart(plan); break; }
+          // Claude-style launch dialog; plain terminals get a line prompt instead.
+          let a = await this.withPhone(launchDialog({ engine: this, name: board.name, plan, planner: this.plannerAgent(), critic: this.critic }),
+            `Run workflow ${board.name}?\n${plan.summary || ''}\n${plan.steps.map((s) => `${s.id}. ${s.title} · ${this.nameOf(s.agent, this.stepModel(s))}`).join('\n')}`,
+            [{ key: 'yes', label: 'Yes, run it' }, { key: 'always', label: 'Yes, don\'t ask again' }, { key: 'no', label: 'No' }]);
+          if (a === undefined) {
+            this.showPlan(plan);
+            const t = await ask(`\n${k.cyan('Run this workflow?')} ${k.gray('[Enter] yes · n no · or type what to change')} › `);
+            a = t === null || /^(n|no|არა|ara)$/i.test(t) ? 'no' : !t || /^(y|yes|კი|ki|ok|ჰო|ho)$/i.test(t) ? 'yes' : { feedback: t };
+          }
+          if (a === null || a === 'no') { log(k.gray(`  ⎿  Workflow ${board.name} was not run`)); return false; }
+          if (a === 'always') this.autoApprove = true;
+          if (a === 'yes' || a === 'always') { this.workflowStart(plan); break; }
+          log(`${k.gray('>')} ${a.feedback}`);
+          const revised = await this.makePlan(task, team, { prev: plan, feedback: a.feedback });
+          if (!revised) return false;
+          plan = revised;
+          if (!plan.steps.length) { this.lastReply = plan.answer || plan.summary; log(`\n${bullet(renderMarkdown(this.lastReply))}`); return true; }
+        }
+      }
+
+      this.state = {
+        task, base, plan, status: {}, summaries: {}, snaps: {}, files: {}, learned: {}, reviews: [], ledger: this.session.slice(mark),
+        created: new Date().toISOString(), mode: this.cfg.mode,
+      };
+      this.save();
+      if (opts.planOnly) {
+        this.lastReply = [plan.summary, ...plan.steps.map((s) => `${s.id}. ${s.title} (${this.nameOf(s.agent, this.stepModel(s))}): ${s.do}`)].filter(Boolean).join('\n');
+        if (this.permMode !== 'plan') log(k.gray('Plan saved. /run to execute it.'));
+        return true;
+      }
+      this.boardSteps();
+      const ok = await this.execute(opts);
+      this.remember(task);
+      return ok;
+    } finally {
+      this.ctrl = null;
+      board.end();
+    }
+  }
+
+  // Every step of the plan on the board, so the live block shows what is still to come.
+  boardSteps() {
+    const st = this.state;
+    for (const s of st.plan.steps) {
+      const it = board.pending(s.id, {
+        title: st.plan.direct ? short(st.task, 60) : `${s.id} ${s.title}`, agent: s.agent, model: this.stepModel(s), effort: this.stepEffort(s), role: 'exec',
+      });
+      if (FINISHED.has(st.status[s.id])) it.status = st.status[s.id];
+    }
+  }
+
+  // Keep a one-line memory of each turn so the next direct request has context.
+  remember(task) {
+    const st = this.state;
+    if (!st) return;
+    const steps = st.plan.steps;
+    const reply = st.plan.direct
+      ? st.summaries.s1 || ''
+      : `${st.plan.summary} (${steps.filter((s) => st.status[s.id] === 'done').length}/${steps.length} steps done: ${steps.map((s) => s.title).join('; ')})`;
+    if (!reply) return;
+    this.convo.push({ user: short(task, 300), agent: st.plan.direct ? steps[0].agent : 'orchestrator', reply: short(reply, 400) });
+    this.convo = this.convo.slice(-6);
+  }
+
+  async resume(opts = {}) {
+    if (!this.state) { log(k.gray('No saved plan here.')); return false; }
+    if (this.state.plan.steps.every((s) => FINISHED.has(this.state.status[s.id]))) { log(k.gray('The last plan is already finished.')); return true; }
+    this.ctrl = new AbortController();
+    board.begin(this.state.task, 'orch');
+    try {
+      this.shadow.init();
+      board.description = this.state.plan.summary || '';
+      log(`\n${k.green('⏺')} ${k.bold(`Workflow(${board.name})`)} ${k.gray('· resumed')}`);
+      this.showPlan({ ...this.state.plan, summary: '', assumptions: [] }, this.state.status);
+      this.boardSteps();
+      return await this.execute(opts);
+    } finally {
+      this.ctrl = null;
+      board.end();
+    }
+  }
+
+  // Planner and reviewer calls are told not to edit; agy cannot enforce that, so check.
+  guardReadOnly(base) {
+    const now = this.shadow.snap('orc: after planning');
+    const changed = this.shadow.changed(base, now);
+    if (changed.length) {
+      log(k.yellow(`! the planner edited files (${changed.slice(0, 5).join(', ')}); reverting them`));
+      this.shadow.restore(base);
+    }
+  }
+
+  // ── execution ───────────────────────────────────────────────────────
+  async execute(opts) {
+    const st = this.state;
+    const steps = st.plan.steps;
+    const t0 = Date.now();
+    log('');
+    while (!this.aborted) {
+      const pending = steps.filter((s) => !FINISHED.has(st.status[s.id]));
+      if (!pending.length) break;
+      const ready = pending.filter((s) => s.deps.every((d) => FINISHED.has(st.status[d])));
+      if (!ready.length) {
+        log(k.red(`✖ steps ${pending.map((s) => s.id).join(', ')} wait on steps that did not finish`));
+        return this.finish(t0, true);
+      }
+      const batch = this.pickBatch(ready);
+      const before = this.shadow.snap(`orc: before ${batch.map((s) => s.id).join(',')}`);
+      for (const s of batch) { st.snaps[s.id] = before; st.status[s.id] = 'running'; }
+      this.save();
+      for (const s of batch) await this.hook('beforeStep', { stepId: s.id, title: s.title, files: s.files, status: 'running' });
+
+      let guard = null;
+      try { this.rules = loadPermissions(this.cwd); guard = guardSnapshot(this.cwd, this.rules); } catch { /* no rules */ }
+      const best = this.bestOf(batch);
+      const results = best ? [await this.bestStep(batch[0], before, best)]
+        : batch.isolated ? await this.runIsolated(batch, before)
+          : await Promise.all(batch.map((s) => this.execStep(s)));
+      let after = this.shadow.snap(`orc: after ${batch.map((s) => s.id).join(',')}`);
+      // Protected files (.orc/permissions.json deny) changed anyway? Put them back.
+      if (this.rules) {
+        try {
+          const bad = after ? checkChanges(this.rules, this.shadow.changed(before, after)) : [];
+          const r1 = bad.length ? restoreFiles(this.cwd, before, bad) : { restored: [], deleted: [] };
+          const r2 = guard ? guardRestore(this.cwd, this.rules, guard) : { restored: [], deleted: [] };
+          const undone = [...r1.restored, ...r1.deleted, ...r2.restored, ...r2.deleted];
+          if (undone.length) {
+            log(k.yellow(`⚠ permissions: put back ${undone.join(', ')}`));
+            after = this.shadow.snap('orc: permissions restore');
+          }
+        } catch (e) { log(k.yellow(`permissions check: ${e.message}`)); }
+      }
+      // Which files each step changed, for the vault (steps in a batch declare disjoint files).
+      const changed = after ? this.shadow.changed(before, after) : [];
+      for (const [i, s] of batch.entries()) {
+        const mine = results[i].files ? results[i].files : batch.length > 1 && s.files.length ? changed.filter((f) => s.files.some((d) => normPath(d) === normPath(f))) : changed;
+        st.files = st.files || {}; st.learned = st.learned || {};
+        st.files[s.id] = [...new Set([...(st.files[s.id] || []), ...mine])];
+        if (results[i].learned?.length) st.learned[s.id] = results[i].learned;
+      }
+      if (this.aborted) break;
+
+      const good = [];
+      for (const [i, s] of batch.entries()) {
+        const r = results[i];
+        if (r.status === 'done') { good.push(s); st.summaries[s.id] = r.summary; continue; }
+        // A direct turn ends like a chat reply: the agent already said what went wrong.
+        if (st.plan.direct) { st.status[s.id] = 'failed'; st.summaries[s.id] = r.summary; this.save(); return this.finish(t0, false); }
+        const choice = await this.onFailure(s, r.error || r.note || 'the agent reported it is blocked', opts);
+        if (choice === 'retry') delete st.status[s.id];
+        else if (choice === 'skip') st.status[s.id] = 'skipped';
+        else { st.status[s.id] = 'failed'; this.save(); return this.finish(t0, true); }
+      }
+      if (good.length) {
+        const passed = await this.verifyAndFix(good, before);
+        if (this.aborted) break;
+        if (!passed && st.plan.direct) {
+          log(k.yellow('  ⎿  checks or review still fail after the fix rounds · /rewind restores the files'));
+        } else if (!passed) {
+          const choice = await this.onFailure(good[0], 'checks or review still fail after fixes', opts, true);
+          if (choice === 'retry') { for (const s of good) delete st.status[s.id]; this.save(); continue; }
+          if (choice !== 'skip') { for (const s of good) st.status[s.id] = 'failed'; this.save(); return this.finish(t0, true); }
+        }
+        for (const s of good) st.status[s.id] = 'done';
+      }
+      this.save();
+    }
+    for (const s of steps) if (st.status[s.id] === 'running') delete st.status[s.id];
+    this.save();
+    return this.finish(t0, this.aborted);
+  }
+
+  // Ready steps run together only when they declare disjoint files.
+  pickBatch(ready) {
+    const batch = [];
+    const used = new Set();
+    for (const s of ready) {
+      if (batch.length >= this.mode.parallel) break;
+      if (!s.files.length) { if (!batch.length) batch.push(s); break; }
+      const files = s.files.map(normPath);
+      if (files.some((f) => used.has(f))) continue;
+      batch.push(s);
+      files.forEach((f) => used.add(f));
+    }
+    if (!batch.length) batch.push(ready[0]);
+    // With worktrees, steps that share files (or name none) run together too, each in its own
+    // copy of the project; their changes are merged back one by one.
+    if (this.cfg.worktrees !== 'off' && !ready[0].direct) {
+      for (const s of ready) {
+        if (batch.length >= this.mode.parallel) break;
+        if (!batch.includes(s)) { batch.push(s); batch.isolated = true; }
+      }
+    }
+    return batch;
+  }
+
+  async execStep(s, extra = '', effortOverride = null, cwd = null) {
+    const st = this.state;
+    const effort = effortOverride || this.stepEffort(s);
+    const history = st.plan.steps.filter((x) => st.status[x.id] === 'done')
+      .map((x) => `${x.id} ${x.title}${st.summaries[x.id] ? `: ${st.summaries[x.id]}` : ''}`);
+    let prompt = s.direct ? P.directPrompt({ task: s.do, convo: this.convo, plan: this.permMode === 'plan' }) : P.execPrompt({ task: st.task, step: s, history, extra });
+    if (s.direct && extra) prompt += `\n\n${extra}`;
+    const r = await this.call({
+      agent: s.agent, role: 'exec', effort, model: s.model ?? this.execModel(s.agent), key: s.id, echo: !!s.direct,
+      label: `${s.direct ? '' : `${s.id} `}${this.nameOf(s.agent, this.stepModel(s))}·${effort}`, prompt, files: s.files || [], cwd, perm: s.perm,
+    });
+    if (r.agent && r.agent !== s.agent) { s.agent = r.agent; s.model = undefined; } // a limit moved it to another agent
+    const j = s.direct ? {} : extractJSON(r.text) || {}; // a direct reply is plain text, like a chat
+    const status = r.ok ? (j.status === 'blocked' ? 'blocked' : 'done') : 'failed';
+    let summary = String(j.summary || (s.direct ? r.text : short(r.text, 240)) || '');
+    // Facts for the next agents: "learned" in the JSON, or LEARNED: lines in a chat reply.
+    let learned = arr(j.learned).map(String).filter(Boolean);
+    if (s.direct) {
+      learned = [...summary.matchAll(/^\s*LEARNED:\s*(.+)$/gm)].map((m) => m[1].trim());
+      summary = summary.replace(/^\s*LEARNED:.*$\n?/gm, '').trim();
+    }
+    const it = board.get(s.id);
+    if (it && status === 'blocked') it.status = 'blocked';
+    if (s.direct) this.lastReply = summary;
+    if (s.direct) {
+      // Chat-like output: the reply itself (markdown), then a quiet status line.
+      if (summary && r.ok) log(`\n${bullet(renderMarkdown(summary.trim()))}`);
+      if (!this.aborted) log(k.gray(`  ⎿  ${this.nameOf(s.agent, this.stepModel(s))}·${effort} · ${fmtDur(r.ms)} · ${usageStr(r.usage)}`));
+    } else {
+      log(`${status === 'done' ? k.green('✔') : k.red('✖')} ${k.bold(s.id)} ${s.title} ${this.who(s.agent, this.stepModel(s), effort)} ${k.gray('·')} ${meta(fmtDur(r.ms), usageStr(r.usage))}`);
+      if (summary) log(k.gray(`  ${short(summary, 300)}`));
+    }
+    if (!r.ok && !this.aborted) log(k.red(`  ${short(r.error, 300)}`));
+    else if (j.note) log(k.yellow(`  note: ${short(j.note, 300)}`));
+    return { ok: r.ok, status, summary, note: j.note, error: r.error, learned };
+  }
+
+  // Steps in their own worktrees (copies of the project in shadow.git), merged back in order.
+  async runIsolated(batch, before) {
+    const wts = [];
+    try {
+      for (const s of batch) wts.push(createWorktree(this.cwd, before, s.id));
+      log(k.gray(`  ⎿  ${batch.length} steps in parallel, each in its own worktree`));
+      const results = await Promise.all(batch.map((s, i) => this.execStep(s, '', null, wts[i].dir)));
+      for (const [i, s] of batch.entries()) {
+        if (results[i].status !== 'done' || this.aborted) continue;
+        const c = collectChanges(wts[i]);
+        results[i].files = c.files || [];
+        if (!c.patch) continue;
+        const pre = this.shadow.snap(`orc: before merging ${s.id}`);
+        const a = applyChanges(this.cwd, c.patch, { threeWay: true });
+        if (!a.ok || a.conflicts?.length) {
+          if (pre) this.shadow.restore(pre);
+          log(k.yellow(`  ↻ ${s.id} clashed with a parallel step (${a.conflicts?.join(', ') || short(a.error, 120)}): running it again on the merged files`));
+          results[i] = await this.execStep(s);
+        }
+      }
+      return results;
+    } catch (e) {
+      // No worktrees (git trouble): run the steps one after another in the project instead.
+      log(k.yellow(`  worktrees unavailable (${short(e.message, 120)}): running the steps one by one`));
+      const out = [];
+      for (const s of batch) out.push(await this.execStep(s));
+      return out;
+    } finally {
+      for (const wt of wts) { try { removeWorktree(wt); } catch { /* keep going */ } }
+    }
+  }
+
+  // Ultracode "best of N": several agents do the same step in separate worktrees, a reviewer
+  // picks the best result, and only that one lands in the project.
+  bestOf(batch) {
+    const n = Number(this.cfg.bestOf) || 0;
+    if (n < 2 || this.cfg.mode !== 'ultra' || batch.length !== 1 || batch[0].direct) return 0;
+    return Math.min(n, 4);
+  }
+  async bestStep(s, before, n) {
+    const team = this.team();
+    const agents = [s.agent, ...team.filter((a) => a !== s.agent)];
+    log(k.gray(`  ⎿  best of ${n}: ${Array.from({ length: n }, (_, i) => { const a = agents[i % agents.length]; return this.nameOf(a, a === s.agent ? this.stepModel(s) : ''); }).join(' vs ')}`));
+    const tries = [];
+    const { winner, candidates } = await bestOfN({
+      cwd: this.cwd, sha: before, n, threeWay: true,
+      run: async (i, dir) => {
+        const agent = agents[i % agents.length];
+        const step = { ...s, id: `${s.id}#${i + 1}`, agent, model: agent === s.agent ? s.model : undefined };
+        tries[i] = await this.execStep(step, '', null, dir);
+        return tries[i];
+      },
+      judge: async (cands) => {
+        const ok = cands.filter((c) => c.result?.status === 'done' && c.patch);
+        if (ok.length <= 1) return ok[0]?.i ?? null;
+        const judgeAgent = this.pickOther(team, s.agent);
+        const r = await this.call({
+          agent: judgeAgent, role: 'review', effort: 'high', label: `judge ${this.nameOf(judgeAgent, '')}`, title: `Best of ${n}: ${s.id}`,
+          prompt: `Several agents did the same step independently. Pick the best result: correct, complete, minimal, in the project's style.
+
+STEP ${s.id}: ${s.title}
+Do: ${s.do}
+Done when: ${s.done}
+
+${ok.map((c) => `=== CANDIDATE ${c.i} (${this.nameOf(agents[c.i % agents.length], '')}): ${short(c.result.summary, 300)}\nFiles: ${c.files.join(', ')}\n${String(c.patch).slice(0, 6000)}`).join('\n\n')}
+
+Reply with ONLY this JSON: {"winner": <candidate number>, "why": "one sentence"}`,
+        });
+        const j = extractJSON(r.text) || {};
+        if (j.why) log(k.gray(`  ◆ judge: candidate ${j.winner} · ${short(j.why, 200)}`));
+        return ok.some((c) => c.i === j.winner) ? j.winner : ok[0].i;
+      },
+    });
+    if (winner === null) return tries.find(Boolean) || { ok: false, status: 'failed', summary: '', error: 'no candidate finished the step' };
+    const res = { ...tries[winner], files: candidates[winner].files };
+    const wa = agents[winner % agents.length];
+    log(`${k.green('✔')} ${k.bold(s.id)} best of ${n}: candidate ${winner + 1} (${this.who(wa, wa === s.agent ? this.stepModel(s) : '')}) won`);
+    return res;
+  }
+
+  async verifyAndFix(batch, before) {
+    const reviewOn = this.cfg.review === 'on' || (this.cfg.review !== 'off' && this.mode.review);
+    let reviewed = false;
+    for (let attempt = 0; ; attempt++) {
+      const now = this.shadow.head();
+      if (!this.shadow.changed(before, now).length) {
+        if (attempt === 0 && !batch[0].direct) log(k.gray('  (no file changes)'));
+        return true;
+      }
+      let fail = await this.runChecks(batch);
+      if (this.aborted) return false;
+      if (!fail) {
+        // .orc/hooks.json afterStep: a blocking hook that fails counts like a failed check.
+        const h = await this.hook('afterStep', { stepId: batch.map((s) => s.id).join(','), title: batch.map((s) => s.title).join('; '), files: this.shadow.changed(before, now), status: 'done' });
+        const bad = h.failures.filter((f) => f.blocking);
+        if (bad.length) fail = { cmd: bad[0].run, tail: bad.map((f) => `${f.run} (exit ${f.code})\n${f.output}`).join('\n') };
+      }
+      let report = fail ? `$ ${fail.cmd}\n${fail.tail}` : '';
+      if (!fail && reviewOn && !reviewed) {
+        reviewed = true;
+        const issues = await this.review(batch, before, now);
+        if (issues.length) this.state.reviews = [...(this.state.reviews || []), ...issues.map(String)];
+        if (this.aborted) return false;
+        if (issues.length) report = `A reviewer found:\n- ${issues.join('\n- ')}`;
+      }
+      if (!report) return true;
+      if (attempt >= this.mode.maxFix) return false;
+      const owner = batch[0];
+      log(k.yellow(`↻ fix ${attempt + 1}/${this.mode.maxFix} → ${owner.id} ${owner.agent}`));
+      const others = batch.length > 1 ? `\nSteps that ran in parallel with yours: ${batch.map((s) => `${s.id} ${s.title}`).join('; ')}` : '';
+      const r = await this.execStep(owner, P.fixNote(report) + others, bump(this.stepEffort(owner)));
+      this.shadow.snap(`orc: fix ${owner.id} #${attempt + 1}`);
+      if (this.aborted || !r.ok) return false;
+    }
+  }
+
+  async runChecks(batch = []) {
+    const cmds = [...new Set([...batch.map((s) => s.verify).filter(Boolean), ...(this.cfg.verify || [])])];
+    for (const cmd of cmds) {
+      const it = board.add({ title: `$ ${short(cmd, 40)}`, role: 'check' });
+      board.run(it, { prompt: cmd });
+      note(`… check ${short(cmd, 50)}`);
+      const r = await sh(cmd, { cwd: this.cwd, timeoutMs: this.cfg.checkTimeoutMin * 60000, signal: this.ctrl?.signal });
+      board.done(it, { status: r.code === 0 ? 'done' : this.aborted ? 'cancelled' : 'failed', output: `\`\`\`\n${tail(r.out, 30, 3000)}\n\`\`\`` });
+      if (this.aborted) return null;
+      if (r.code === 0) { log(`  ${k.green('✔')} ${meta(cmd, fmtDur(r.ms))}`); continue; }
+      log(`  ${k.red('✖')} ${cmd} ${meta(`exit ${r.code}${r.killed ? ` (${r.killed})` : ''}`)}`);
+      log(k.dim(tail(r.out, 8, 800).replace(/^/gm, '    ')));
+      return { cmd, tail: tail(r.out) };
+    }
+    return null;
+  }
+
+  async review(batch, before, now) {
+    const team = available(this.cfg); // the reviewer may come from outside the executing team
+    const exec = batch[0].agent;
+    const reviewer = this.cfg.reviewer !== 'auto' && team.includes(this.cfg.reviewer) ? this.cfg.reviewer : this.pickOther(team, exec);
+    const r = await this.call({
+      agent: reviewer, role: 'review', effort: 'high', label: `review ${this.nameOf(reviewer, '')}`, title: `Review ${batch.map((s) => s.id).join(',')}`,
+      prompt: P.reviewPrompt({ task: this.state.task, steps: batch, diff: this.shadow.diff(before, now) }),
+    });
+    const j = extractJSON(r.text) || {};
+    const issues = j.ok === false ? arr(j.issues) : [];
+    log(`  ${issues.length ? k.yellow('◆') : k.green('◆')} review ${this.who(reviewer, '', 'high')} ${k.gray('·')} ${meta(fmtDur(r.ms), usageStr(r.usage), issues.length ? `${issues.length} issue(s)` : r.ok ? 'ok' : 'failed')}`);
+    for (const i of issues) log(k.gray(`    · ${short(i, 200)}`));
+    return issues;
+  }
+
+  async onFailure(step, reason, opts, afterChecks = false) {
+    log(k.red(`✖ ${step.id}: ${short(reason, 300)}`));
+    await this.hook('onFailure', { stepId: step.id, title: step.title, files: step.files, status: 'failed' });
+    if (this.aborted) return 'abort';
+    // auto mode asks nothing: one more try, then the workflow stops.
+    if (opts.yes || this.noAsk) {
+      if (this.noAsk && !this.autoRetried.has(step.id)) { this.autoRetried.add(step.id); log(k.gray(`  ⎿  auto mode: retrying ${step.id}`)); return 'retry'; }
+      return 'abort';
+    }
+    const options = [
+      { key: 'retry', label: 'Retry the step' },
+      { key: 'skip', label: afterChecks ? 'Skip it and keep the changes' : 'Skip it' },
+      { key: 'undo', label: 'Undo this step and stop' },
+      { key: 'abort', label: 'Stop the workflow' },
+    ];
+    const pick = await this.withPhone(choiceDialog({ title: `${step.id} ${step.title} did not finish`, body: [short(reason, 400)], options }),
+      `✖ ${step.id} ${step.title} did not finish\n${short(reason, 400)}`, options);
+    if (pick !== undefined) {
+      if (pick === 'undo') this.undo(step.id);
+      return pick === 'retry' || pick === 'skip' ? pick : 'abort';
+    }
+    const a = await ask(`  ${k.gray(`[r]etry · [s]kip${afterChecks ? ' (keep changes)' : ''} · [u]ndo step and stop · [a]bort`)} › `);
+    const c = (a || 'a')[0].toLowerCase();
+    if (c === 'r') return 'retry';
+    if (c === 's') return 'skip';
+    if (c === 'u') this.undo(step.id);
+    return 'abort';
+  }
+
+  finish(t0, stopped) {
+    const st = this.state;
+    const head = this.shadow.snap('orc: end');
+    const n = st.plan.steps.filter((s) => st.status[s.id] === 'done').length;
+    const stat = this.shadow.stat(st.base, head);
+    this.remember(st, stopped, head);
+    // A desktop notification when long work ends (cfg.notify, cfg.notifyAfterSec).
+    const took = Date.now() - board.start;
+    if (shouldNotify(took, this.cfg)) {
+      const failedAny = st.plan.steps.some((s) => st.status[s.id] === 'failed');
+      if (this.remote?.paired?.()) this.remote.notify(`orc: ${stopped ? (failedAny ? 'failed' : 'stopped') : 'done'} · ${st.plan.direct ? short(st.task, 80) : board.name || 'workflow'} · ${fmtDur(took)}`, short(this.lastReply || '', 1500)).catch(() => {});
+      try { notify({ title: `orc: ${stopped ? (failedAny ? 'failed' : 'stopped') : 'done'}`, body: `${st.plan.direct ? short(st.task, 80) : board.name || 'workflow'} · ${fmtDur(took)}` }); } catch { /* optional */ }
+    }
+    if (!st.plan.direct) {
+      const failed = st.plan.steps.some((s) => st.status[s.id] === 'failed');
+      const files = head ? this.shadow.changed(st.base, head) : [];
+      this.hook('afterWorkflow', { files, status: stopped ? (failed ? 'failed' : 'stopped') : 'done' });
+      if (!stopped) this.hook('onDone', { files, status: 'done' });
+    }
+    if (st.plan.direct) {
+      // A direct turn only needs the file summary, if anything changed.
+      if (stat) log(k.gray(stat.replace(/^/gm, '  ')));
+      if (stopped) log(k.yellow('■ stopped') + k.gray(' · /rewind restores the files'));
+      st.finished = !stopped;
+      this.save();
+      return !stopped;
+    }
+    this.lastReply = [st.plan.summary, ...st.plan.steps.map((s) => `- ${s.id} ${s.title}: ${st.status[s.id] || 'not run'}${st.summaries[s.id] ? ` · ${st.summaries[s.id]}` : ''}`)].filter(Boolean).join('\n');
+    const agents = board.items.filter((i) => !i.side && i.agent).length;
+    const failed = st.plan.steps.some((s) => st.status[s.id] === 'failed');
+    const word = stopped ? (board.paused ? 'paused' : failed ? 'failed' : 'stopped') : 'done';
+    const mark = stopped ? (failed ? k.red('⏺') : k.yellow('⏺')) : k.green('⏺');
+    log(`\n${mark} ${k.bold(`Workflow(${board.name || 'workflow'})`)} ${k.gray(`· ${word} · ${n}/${st.plan.steps.length} steps · ${agents} agents · ${fmtDur(Date.now() - board.start)} · ↓ ${fmtTok(board.tokens())} tokens`)}`);
+    st.plan.steps.forEach((s, i) => {
+      const ss = st.status[s.id];
+      const ic = ss === 'done' ? k.green('✔') : ss === 'failed' ? k.red('✖') : ss === 'skipped' ? k.gray('⊘') : k.gray('○');
+      log(`  ${i ? ' ' : k.gray('⎿')}  ${ic} ${k.bold(s.id)} ${s.title}${st.summaries[s.id] ? k.gray(` · ${short(st.summaries[s.id], 140)}`) : ''}`);
+    });
+    if (stat) log(k.gray(stat.replace(/^/gm, '     ')));
+    log(k.gray(`     tokens: ${ledgerLine(st.ledger)}`));
+    log(k.gray(stopped ? '     /run continues · /rewind restores the files · ctrl+o shows every agent' : '     /rewind restores the files · ctrl+o shows every agent'));
+    st.finished = !stopped;
+    this.save();
+    return !stopped;
+  }
+
+  // .orc/hooks.json: never lets a hook error break a run.
+  async hook(event, ctx) {
+    try { return await runHooks(event, { task: this.state?.task || '', ...ctx }, { cwd: this.cwd, log }); }
+    catch (e) { log(k.yellow(`hook ${event}: ${e.message}`)); return { ok: true, failures: [] }; }
+  }
+
+  // Writes the turn or workflow into the vault, so the next agent knows what happened.
+  remember(st, stopped, head) {
+    if (!this.vault || !st?.plan) return;
+    try {
+      const steps = st.plan.steps.map((s) => ({
+        id: s.id, title: s.title, model: this.nameOf(s.agent, this.stepModel(s)), effort: this.stepEffort(s),
+        status: st.status[s.id], summary: st.summaries[s.id], files: st.files?.[s.id] || [], learned: st.learned?.[s.id] || [],
+      }));
+      const files = head ? this.shadow.changed(st.base, head) : [...new Set(steps.flatMap((s) => s.files))];
+      if (st.plan.direct) {
+        const s = steps[0];
+        this.vault.recordTurn({ task: st.task, reply: s?.summary || '', model: s?.model || '', files, learned: s?.learned || [] });
+        return;
+      }
+      const failed = st.plan.steps.some((s) => st.status[s.id] === 'failed');
+      this.vault.recordTask({
+        task: st.task, name: board.name, summary: st.plan.summary, steps, files, reviews: st.reviews,
+        status: stopped ? (failed ? 'failed' : 'stopped') : 'done', mode: this.cfg.mode,
+        tokens: board.tokens(), started: new Date(st.created || Date.now()),
+      });
+    } catch (e) {
+      if (process.env.ORC_DEBUG) log(k.gray(`vault: ${e.message}`));
+    }
+  }
+
+  // ── utilities used by the REPL ──────────────────────────────────────
+  undo(stepId) {
+    const st = this.state;
+    if (!st) return log(k.gray('Nothing to undo.'));
+    const sha = stepId ? st.snaps[stepId] : st.base;
+    if (!sha) return log(k.red(`No checkpoint for ${stepId}.`));
+    const r = this.shadow.restore(sha);
+    if (!r.ok) return log(k.red(`Undo failed: ${r.error}`));
+    st.redo = r.before;
+    const order = st.plan.steps.map((s) => s.id);
+    for (const id of stepId ? order.slice(order.indexOf(stepId)) : order) delete st.status[id];
+    st.finished = false;
+    this.save();
+    log(k.green(`↶ restored the files to before ${stepId || 'the task'}`) + k.gray(' · /redo reverses this · /run re-runs'));
+  }
+
+  redo() {
+    const st = this.state;
+    if (!st?.redo) return log(k.gray('Nothing to redo.'));
+    const r = this.shadow.restore(st.redo);
+    delete st.redo;
+    this.save();
+    log(r.ok ? k.green('↷ restored the files to before the undo') : k.red(`Redo failed: ${r.error}`));
+  }
+
+  diff(full = false) {
+    if (!this.state) return log(k.gray('No task yet.'));
+    this.shadow.init();
+    const head = this.shadow.snap('orc: diff');
+    const text = full ? this.shadow.diff(this.state.base, head, [], 200000) : this.shadow.stat(this.state.base, head);
+    log(text || k.gray('No changes since the task started.'));
+  }
+
+  status() {
+    const st = this.state;
+    if (!st) return log(k.gray('No task yet.'));
+    log(`${k.bold('Task')} ${short(st.task, 200)} ${meta(st.created?.slice(0, 16).replace('T', ' '), st.mode)}`);
+    this.showPlan(st.plan, st.status);
+    log(k.gray(`  tokens: ${ledgerLine(st.ledger)}`));
+  }
+
+  // /btw: a side question. Read-only, low effort, and not added to the conversation.
+  async btw(question, agent) {
+    const av = available(this.cfg);
+    const solo = this.cfg.solo || {};
+    const useSolo = !agent && this.cfg.run === 'direct' && av.includes(solo.agent);
+    const who = agent && av.includes(agent) ? agent : useSolo ? solo.agent : this.plannerAgent();
+    if (!who) return log(k.red('No agent available.'));
+    const model = useSolo ? solo.model || '' : who === this.cfg.planner ? this.cfg.plannerModel || '' : '';
+    // Runs beside the main task (its own abort controller), like Claude's /btw.
+    const ctrl = new AbortController();
+    this.sideCtrl = ctrl;
+    try {
+      const r = await this.call({
+        agent: who, role: 'review', effort: 'low', model, side: true, signal: ctrl.signal,
+        title: `btw: ${short(question, 40)}`, label: `btw ${who}`, prompt: P.askPrompt({ question, map: repoMap(this.cwd) }),
+      });
+      log(`\n${r.ok ? bullet(renderMarkdown(r.text.trim()), k.cyan('⏺')) : k.red(`✖ ${r.error}`)}`);
+      log(k.gray(`  ⎿  btw · ${who} · ${fmtDur(r.ms)} · ${usageStr(r.usage)}`));
+    } finally {
+      if (this.sideCtrl === ctrl) this.sideCtrl = null;
+    }
+  }
+
+  // A chat turn while a workflow runs in the background (Ctrl+B): the chosen model answers or
+  // edits, told which files the workflow is working on so the two do not collide.
+  async aside(task, agent, images = []) {
+    const av = available(this.cfg);
+    const solo = this.cfg.solo || {};
+    const who = agent && av.includes(agent) ? agent : av.includes(solo.agent) ? solo.agent : this.plannerAgent();
+    if (!who) return log(k.red('No agent available.'));
+    const model = !agent || agent === solo.agent ? solo.model || '' : '';
+    const effort = solo.effort || 'medium';
+    const busyFiles = [...new Set((this.state?.plan?.steps || []).filter((s) => !['done', 'skipped'].includes(this.state.status[s.id])).flatMap((s) => s.files || []))];
+    const bgNote = `A workflow is running in the background on: ${short(this.state?.task || '', 200)}${busyFiles.length ? `\nDo not edit these files, the workflow is working on them: ${busyFiles.join(', ')}` : ''}`;
+    const ctrl = new AbortController();
+    this.sideCtrl = ctrl;
+    try {
+      const r = await this.call({
+        agent: who, role: 'exec', effort, model, side: true, signal: ctrl.signal, echo: true, images,
+        title: short(task, 50), label: `${this.nameOf(who, model)}·${effort}`,
+        prompt: `${P.directPrompt({ task, convo: this.convo, plan: this.permMode === 'plan' })}\n\n${bgNote}`,
+      });
+      const reply = String(r.text || '').replace(/^\s*LEARNED:.*$\n?/gm, '').trim();
+      if (r.ok && reply) log(`\n${bullet(renderMarkdown(reply))}`);
+      else if (!ctrl.signal.aborted) log(k.red(`✖ ${short(r.error, 300)}`));
+      log(k.gray(`  ⎿  ${this.nameOf(who, model)}·${effort} · ${fmtDur(r.ms)} · ${usageStr(r.usage)} · workflow still running in the background`));
+      this.lastReply = reply;
+      this.convo = [...this.convo, { user: short(task, 200), agent: who, reply: short(reply, 600) }].slice(-6);
+      try { this.vault?.recordTurn({ task, reply, model: this.nameOf(who, model) }); } catch { /* optional */ }
+    } finally {
+      if (this.sideCtrl === ctrl) this.sideCtrl = null;
+    }
+  }
+
+  // /review, /security-review: a read-only review of the uncommitted changes, beside other work.
+  async codeReview({ focus = '', security = false, agent } = {}) {
+    let diff = sh_git(this.cwd, ['diff', 'HEAD']) || sh_git(this.cwd, ['diff']);
+    if (!diff && this.state?.base) { this.shadow.init(); diff = this.shadow.diff(this.state.base, this.shadow.snap('orc: review'), [], 200000); }
+    if (!diff?.trim()) return log(k.gray('No changes to review (git diff and the last task are both empty).'));
+    const av = available(this.cfg);
+    const who = agent && av.includes(agent) ? agent : this.cfg.reviewer !== 'auto' && av.includes(this.cfg.reviewer) ? this.cfg.reviewer : av.includes('claude') ? 'claude' : av[0];
+    if (!who) return log(k.red('No agent available.'));
+    const ctrl = new AbortController();
+    this.sideCtrl = ctrl;
+    try {
+      const r = await this.call({
+        agent: who, role: 'review', effort: 'high', side: true, signal: ctrl.signal,
+        title: security ? 'Security review' : 'Code review', label: `review ${who}`,
+        prompt: P.codeReviewPrompt({ diff: diff.slice(0, 120000), focus, security }),
+      });
+      log(`\n${r.ok ? bullet(renderMarkdown(r.text.trim())) : k.red(`✖ ${r.error}`)}`);
+      log(k.gray(`  ⎿  ${security ? 'security review' : 'review'} · ${who} · ${fmtDur(r.ms)} · ${usageStr(r.usage)}`));
+    } finally {
+      if (this.sideCtrl === ctrl) this.sideCtrl = null;
+    }
+  }
+
+  context() {
+    if (!this.convo.length) return log(k.gray('The conversation is empty.'));
+    for (const c of this.convo) log(`${k.cyan('›')} ${c.user}\n  ${k.gray(`${c.agent}: ${c.reply}`)}`);
+    log(k.gray(`${this.convo.length} turns kept as one-line summaries · /compact shortens · /clear empties`));
+  }
+
+  compact() {
+    this.convo = this.convo.slice(-3).map((c) => ({ ...c, user: short(c.user, 120), reply: short(c.reply, 160) }));
+    log(k.gray(`Conversation compacted to ${this.convo.length} short turns.`));
+  }
+
+  clearConversation() { this.convo = []; }
+
+  async checks() {
+    this.ctrl = new AbortController();
+    try {
+      if (!(this.cfg.verify || []).length) return log(k.gray('No project checks configured. /init detects them.'));
+      const fail = await this.runChecks([]);
+      if (!fail && !this.aborted) log(k.green('All checks pass.'));
+    } finally {
+      this.ctrl = null;
+    }
+  }
+
+  cost() {
+    log(`${k.bold('This session')}  ${ledgerLine(this.session)}`);
+    if (this.state?.ledger?.length) log(`${k.bold('Last task')}     ${ledgerLine(this.state.ledger)}`);
+  }
+}
+
+function sh_git(cwd, args) {
+  const r = spawnSync('git', args, { cwd, encoding: 'utf8', maxBuffer: 64e6, windowsHide: true });
+  return r.status === 0 ? r.stdout : '';
+}
+
+// What a task returned, readable: the summary of the JSON answer, or the plan's steps.
+function prettyResult(text) {
+  const j = extractJSON(text);
+  if (!j) return String(text || '').trim();
+  if (Array.isArray(j.steps)) {
+    return [j.summary, j.answer, ...j.steps.map((s) => `- **${s.id || ''}** ${s.title || ''} → ${s.agent || ''}`), ...(j.issues || []).map((i) => `- issue: ${i}`)]
+      .filter(Boolean).join('\n');
+  }
+  if ('ok' in j && Array.isArray(j.issues)) return j.ok ? 'No issues.' : j.issues.map((i) => `- ${i}`).join('\n');
+  return [j.summary, j.note && `**note:** ${j.note}`].filter(Boolean).join('\n\n') || String(text).trim();
+}
+
+export function ledgerLine(ledger = []) {
+  if (!ledger.length) return 'none';
+  const by = {};
+  for (const e of ledger) {
+    const b = (by[e.agent] ||= { calls: 0, fresh: 0, cached: 0, cost: 0 });
+    b.calls++;
+    b.fresh += (e.in || 0) + (e.out || 0);
+    b.cached += e.cached || 0;
+    b.cost += e.cost || 0;
+  }
+  return Object.entries(by).map(([a, b]) =>
+    `${a} ${b.calls}× ${fmtTok(b.fresh)} new${b.cached ? `/${fmtTok(b.cached)} cached` : ''}${b.cost ? ` $${b.cost.toFixed(2)}` : ''}`).join(' · ');
+}

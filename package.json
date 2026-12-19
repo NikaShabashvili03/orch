@@ -1,0 +1,20 @@
+{
+  "name": "orc-cli",
+  "version": "0.1.0",
+  "description": "Terminal orchestrator that plans work and drives Gemini (agy), Codex and Claude as a team of headless agents.",
+  "type": "module",
+  "bin": {
+    "orc": "bin/orc.js"
+  },
+  "files": [
+    "bin",
+    "src"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "test": "node --test \"test/*.test.js\""
+  },
+  "license": "MIT"
+}
